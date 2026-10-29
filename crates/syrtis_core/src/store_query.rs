@@ -2714,6 +2714,15 @@ fn source_ownership_digest(
     Ok(hasher.finalize().to_vec())
 }
 
+// Only a current Pi parse state proves an empty cache was produced by the
+// current parser; legacy empty entries can hide usage even at the same fingerprint.
+fn pi_family_cache_reusable(metadata: &CachedSourceMetadata) -> bool {
+    metadata.message_count != 0
+        || metadata.pi_incremental.as_ref().is_some_and(|state| {
+            state.prefix_hash != [0; 32] && state.prefix_hash == metadata.fingerprint.content_hash
+        })
+}
+
 pub(crate) fn cache_hit(
     cache: &SourceMessageCache,
     identity: CacheIdentity,
@@ -2723,7 +2732,10 @@ pub(crate) fn cache_hit(
 ) -> Result<Option<CachedSourceMetadata>, String> {
     Ok(cache.metadata(identity, path)?.filter(|metadata| {
         fingerprint.is_some_and(|fingerprint| metadata.fingerprint == *fingerprint)
-            && (allow_empty || metadata.message_count != 0)
+            && (metadata.message_count != 0
+                || (allow_empty
+                    && (!matches!(identity.namespace, "pi" | "kimchi" | "senpi" | "omp")
+                        || pi_family_cache_reusable(metadata))))
     }))
 }
 
@@ -2806,8 +2818,27 @@ pub(crate) fn stage_pi_source(
 ) -> Result<(), String> {
     let fingerprint = before.ok_or_else(|| "Pi source fingerprint unavailable; previous scope retained".to_string())?;
     let cached = cache.metadata(identity, path)?;
-    if let Some(metadata) = cached.as_ref().filter(|metadata| metadata.message_count != 0 && metadata.fingerprint == fingerprint) {
-        return stage_cached(query, cache, identity, path, metadata, identity.namespace, index, 0, tag, false);
+    if let Some(metadata) = cached.as_ref().filter(|metadata| {
+        pi_family_cache_reusable(metadata) && metadata.fingerprint == fingerprint
+    }) {
+        // Empty sources retain their existing Report cold phase: they have no
+        // winners, and targeted copies must agree with full rediscovery.
+        return stage_cached(
+            query,
+            cache,
+            identity,
+            path,
+            metadata,
+            identity.namespace,
+            index,
+            if metadata.message_count == 0 {
+                phase
+            } else {
+                0
+            },
+            tag,
+            false,
+        );
     }
     let append = cached.as_ref().filter(|metadata| metadata.retained_count == 0
         && metadata.fallback_count == 0
@@ -2868,7 +2899,17 @@ fn pi_source_fingerprint_for_scan(
     path: &Path,
     classify_only: bool,
 ) -> Result<Option<SourceFingerprint>, String> {
-    let cached = cache.metadata(identity, path)?.filter(|metadata| metadata.message_count != 0);
+    let cached = cache
+        .metadata(identity, path)?
+        .filter(pi_family_cache_reusable);
+    if cached
+        .as_ref()
+        .is_some_and(|metadata| metadata.message_count == 0)
+    {
+        // An empty result must not hide a same-size, same-mtime edit outside
+        // sampled regions. Verify its complete contents before reusing it.
+        return Ok(SourceFingerprint::from_path(path));
+    }
     let previous = cached.as_ref().map(|metadata| &metadata.fingerprint);
     let status = if classify_only {
         SourceFingerprint::check_path_samples_only(path, previous)
@@ -2902,11 +2943,22 @@ pub(crate) fn ingest_pi_sources(
     paths: &[std::path::PathBuf],
     mode: SelectionMode,
 ) -> Result<(), String> {
-    ingest_sources_inner(query, cache, identity, paths, identity.namespace, mode,
-        &|cache, path, classify_only| pi_source_fingerprint_for_scan(cache, identity, path, classify_only), &|_| true, false,
+    ingest_sources_inner(
+        query,
+        cache,
+        identity,
+        paths,
+        identity.namespace,
+        mode,
+        &|cache, path, classify_only| {
+            pi_source_fingerprint_for_scan(cache, identity, path, classify_only)
+        },
+        &|_| true,
+        true,
         |query, cache, path, before, index, phase, tag| {
             stage_pi_source(query, cache, identity, path, before, index, phase, tag)
-        })
+        },
+    )
 }
 
 /// Stream one source into the cache without ever holding its messages in a
@@ -3381,11 +3433,21 @@ where
         );
     for (index, path) in paths.iter().enumerate() {
         // Report misses are re-observed before their cold pass; classification
-        // must not hash a whole changed Pi-family source only to discard it.
+        // may use bounded samples rather than hash a changed source twice.
         let before = fingerprint(cache, path, hit_first)?;
         let hit = cache_hit(cache, identity, path, before.as_ref(), allow_empty)?;
         query.classify(lane, index, hit.is_none())?;
         if let Some(metadata) = hit {
+            // Pi-family empty sources remain in their original cold phase,
+            // even when their verified empty parse is reused.
+            let phase = if hit_first
+                && metadata.message_count == 0
+                && matches!(lane, "pi" | "kimchi" | "senpi" | "omp")
+            {
+                1
+            } else {
+                0
+            };
             stage_cached(
                 query,
                 cache,
@@ -3394,7 +3456,7 @@ where
                 &metadata,
                 lane,
                 index,
-                0,
+                phase,
                 tag(path),
                 false,
             )?;

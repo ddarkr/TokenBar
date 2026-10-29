@@ -1318,6 +1318,199 @@ fn targeted_pi_family_matches_full_ingestion() {
 }
 
 #[test]
+fn pi_family_empty_cache_reuses_verified_results_and_recovers_legacy_entries() {
+    for client in [
+        ClientId::Pi,
+        ClientId::Kimchi,
+        ClientId::Senpi,
+        ClientId::Omp,
+    ] {
+        for mode in [
+            crate::LocalUsageSelection::Report,
+            crate::LocalUsageSelection::LocalClients,
+        ] {
+            let home = TempDir::new().unwrap();
+            let context = context(home.path(), Default::default());
+            let root = context.resolve_client_path(client).unwrap().join("project");
+            let empty = root.join("empty.jsonl");
+            let partial = root.join("partial.jsonl");
+            let valid = root.join("valid.jsonl");
+            let sampled_legacy = root.join("sampled-legacy.jsonl");
+            let full_legacy = root.join("full-legacy.jsonl");
+            write(&empty, pi_family_header().as_bytes());
+            write(&partial, b"{\"type\":\"session\"");
+            write(
+                &valid,
+                (pi_family_header().to_owned() + &pi_family_row("valid", 1, 10)).as_bytes(),
+            );
+            for (path, id, input) in [(&sampled_legacy, "sampled", 30), (&full_legacy, "full", 40)]
+            {
+                write(
+                    path,
+                    ("\u{feff}".to_owned() + pi_family_header() + &pi_family_row(id, 1, input))
+                        .as_bytes(),
+                );
+            }
+
+            let identity = crate::message_cache::CacheIdentity::for_client(client);
+            let cache =
+                crate::message_cache::SourceMessageCache::open_from_root(Some(context.usage_dir()));
+            for (path, sampled) in [(&sampled_legacy, true), (&full_legacy, false)] {
+                let fingerprint = if sampled {
+                    crate::message_cache::SourceFingerprint::from_path_samples_only(path)
+                } else {
+                    crate::message_cache::SourceFingerprint::from_path(path)
+                }
+                .unwrap();
+                cache
+                    .write_source(
+                        identity,
+                        path,
+                        fingerprint,
+                        None,
+                        None,
+                        None,
+                        &mut |_| {},
+                        &mut |_, _| Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            let facts = |snapshot: &crate::LocalUsageSnapshot| {
+                let mut values: Vec<_> = incremental_rows(snapshot)
+                    .iter()
+                    .map(|message| message.tokens.input)
+                    .collect();
+                values.sort_unstable();
+                values
+            };
+            let first =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert_eq!(
+                facts(&first),
+                vec![10, 30, 40],
+                "{client:?} must recover old empty caches"
+            );
+            let initial_empty = cache.metadata(identity, &empty).unwrap().unwrap();
+            let initial_partial = cache.metadata(identity, &partial).unwrap().unwrap();
+            let second =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            let second_empty = cache.metadata(identity, &empty).unwrap().unwrap();
+            let second_partial = cache.metadata(identity, &partial).unwrap().unwrap();
+            assert_eq!(
+                second_empty.generation, initial_empty.generation,
+                "{client:?} empty result churned"
+            );
+            assert_eq!(
+                second_partial.generation, initial_partial.generation,
+                "{client:?} partial result churned"
+            );
+            assert!(!second_partial.pi_incremental.as_ref().unwrap().resumable);
+            let third =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert_eq!(
+                third.generation(),
+                second.generation(),
+                "{client:?} unchanged scope churned"
+            );
+            assert_eq!(facts(&third), vec![10, 30, 40]);
+
+            write(
+                &empty,
+                (pi_family_header().to_owned() + &pi_family_row("appended", 2, 20)).as_bytes(),
+            );
+            let appended = crate::try_synchronize_local_usage_sources(
+                &context,
+                options(client.as_str()),
+                mode,
+                &third,
+                std::slice::from_ref(&empty),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(facts(&appended), vec![10, 20, 30, 40]);
+            write(
+                &partial,
+                (pi_family_header().to_owned() + &pi_family_row("completed", 3, 50)).as_bytes(),
+            );
+            let completed = crate::try_synchronize_local_usage_sources(
+                &context,
+                options(client.as_str()),
+                mode,
+                &appended,
+                std::slice::from_ref(&partial),
+            )
+            .unwrap()
+            .unwrap();
+            let expected = facts(&completed);
+            assert_eq!(expected, vec![10, 20, 30, 40, 50]);
+            let full =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert_eq!(facts(&full), expected);
+        }
+    }
+}
+
+#[test]
+fn pi_family_empty_cache_detects_unsampled_same_metadata_changes() {
+    for client in [
+        ClientId::Pi,
+        ClientId::Kimchi,
+        ClientId::Senpi,
+        ClientId::Omp,
+    ] {
+        for mode in [
+            crate::LocalUsageSelection::Report,
+            crate::LocalUsageSelection::LocalClients,
+        ] {
+            let home = TempDir::new().unwrap();
+            let context = context(home.path(), Default::default());
+            let source = context
+                .resolve_client_path(client)
+                .unwrap()
+                .join("project/masked.jsonl");
+            let record = pi_family_row("masked", 1, 55);
+            let offset = pi_family_header().len() + 16_384;
+            let initial = pi_family_header().to_owned()
+                + &"\n".repeat(16_384)
+                + &" ".repeat(record.len() - 1)
+                + "\n"
+                + &"\n".repeat(120_000);
+            write(&source, initial.as_bytes());
+            let sample =
+                crate::message_cache::SourceFingerprint::from_path_samples_only(&source).unwrap();
+            assert!(crate::message_cache::sample_offsets(initial.len() as u64)
+                .iter()
+                .all(|(start, len)| *start + *len as u64 <= offset as u64
+                    || *start >= (offset + record.len()) as u64));
+            let initial_snapshot =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert!(incremental_rows(&initial_snapshot).is_empty());
+            let modified = fs::metadata(&source).unwrap().modified().unwrap();
+            let mut rewritten = initial.into_bytes();
+            rewritten[offset..offset + record.len()].copy_from_slice(record.as_bytes());
+            fs::write(&source, rewritten).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            assert_eq!(
+                crate::message_cache::SourceFingerprint::from_path_samples_only(&source).unwrap(),
+                sample,
+                "the correction must preserve sampled metadata and bytes",
+            );
+            let updated =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            let rows = incremental_rows(&updated);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].tokens.input, 55);
+        }
+    }
+}
+
+#[test]
 fn targeted_pi_family_falls_back_for_unsupported_dependencies_and_replacement() {
     for client in ["pi", "kimchi", "senpi", "omp"] {
         for mode in [

@@ -1054,10 +1054,14 @@ impl SourceMessageCache {
             // reconciled generation; never publish the pre-merge observation.
             let mut metadata = publish_generation(&transaction,identity,id,generation,&fingerprint,
                 writer.codex_incremental.as_ref(),writer.cacheable,true,old.as_ref())?;
-            if let Some(resume) = writer.pi_incremental.as_ref().filter(|state| state.resumable
-                && state.consumed_offset == fingerprint.size
-                && state.prefix_hash == fingerprint.content_hash
-                && metadata.retained_count == 0) {
+            // A zero-row Pi parse also needs a durable proof of the current
+            // parser, even when a partial or malformed source cannot resume.
+            if let Some(resume) = writer.pi_incremental.as_ref().filter(|state| {
+                (metadata.message_count == 0
+                    || (state.resumable && state.consumed_offset == fingerprint.size))
+                    && state.prefix_hash == fingerprint.content_hash
+                    && metadata.retained_count == 0
+            }) {
                 let bytes = encode(resume)?;
                 let payload = encode(&(bytes.clone(), Sha256::digest(&bytes).to_vec()))?;
                 transaction.execute("UPDATE mc_versions SET pi_resume=?3 WHERE source_id=?1 AND generation=?2",
