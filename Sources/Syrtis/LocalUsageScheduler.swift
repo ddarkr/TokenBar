@@ -88,6 +88,7 @@ final class LocalUsageScheduler {
     private var checkedSequence: UInt64 = 0
     private var dirtyAt: TimeInterval?
     private var topologyRequired = true
+    private var topologyDirtySequence: UInt64 = 1
     /// Bounded coalesced file evidence from FSEvents; never postpones the
     /// periodic full check and never survives force/topology/side syncs.
     private var pendingHintURLs: Set<String>?
@@ -396,7 +397,10 @@ final class LocalUsageScheduler {
     func sourcesChanged(requiresTopology: Bool, changedFileURLs: [String]? = nil) {
         dirtySequence &+= 1
         dirtyAt = dirtyAt ?? monotonicNow()
-        topologyRequired = topologyRequired || requiresTopology
+        if requiresTopology {
+            topologyRequired = true
+            topologyDirtySequence = dirtySequence
+        }
         if requiresTopology || changedFileURLs == nil {
             // The stronger fallback owns the sync: named evidence is
             // meaningless beside topology or unbounded verification.
@@ -424,6 +428,7 @@ final class LocalUsageScheduler {
         pendingHintsOverflowed = false
         if let replaced { retire(replaced) }
         topologyRequired = true; dirtySequence &+= 1; dirtyAt = nil
+        topologyDirtySequence = dirtySequence
         kick()
     }
 
@@ -726,6 +731,7 @@ final class LocalUsageScheduler {
         let issueScopes = requested
         let issueDemanderIDs = demanders(ofScopes: requested)
         let sequence = dirtySequence
+        let topologySequence = topologyDirtySequence
         let forceBarrier = forceRequested
         let now = monotonicNow()
         let full = forceVerified < forceBarrier || now - lastFull >= fullVerificationInterval
@@ -766,7 +772,10 @@ final class LocalUsageScheduler {
             if hintedURLs == nil { lastCheck = completedAt }
             checkedSequence = sequence
             if full { lastFull = completedAt }
-            if topology { lastTopology = completedAt; topologyRequired = false }
+            if topology {
+                lastTopology = completedAt
+                if topologyDirtySequence == topologySequence { topologyRequired = false }
+            }
             if pricing { lastPricing = completedAt }
             forceVerified = max(forceVerified, forceBarrier)
             // Events received during capture belong to the next batch. Give
@@ -781,10 +790,12 @@ final class LocalUsageScheduler {
                     roots: captured.watchManifest.roots,
                     ignoredFileURLs: Array(Set(captured.watchManifest.ignoredFileURLs).union(ignoredOutputs)).sorted(),
                     ignoredBasenameRules: Array(Set(captured.watchManifest.ignoredBasenameRules).union(ignoredWriteRules))
-                        .sorted { $0.parentURL + $0.pattern < $1.parentURL + $1.pattern })
+                        .sorted { $0.parentURL + $0.pattern < $1.parentURL + $1.pattern },
+                    policyScopes: captured.watchManifest.policyScopes)
                 let differs = installedManifest.map {
                     $0.roots != manifest.roots || $0.ignoredFileURLs != manifest.ignoredFileURLs
                         || $0.ignoredBasenameRules != manifest.ignoredBasenameRules
+                        || $0.policyScopes != manifest.policyScopes
                 } ?? true
                 if differs || (topology && hints.diagnostics.requiresVerificationFallback
                                && monotonicNow() - lastHintInstall >= 300) {

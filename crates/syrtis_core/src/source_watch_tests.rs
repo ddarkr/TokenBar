@@ -620,6 +620,205 @@ fn verify_changes_collects_file_change_with_pre_ingestion_baseline() {
 }
 
 #[test]
+fn bounded_manifest_overlay_preserves_old_leases_and_compacts() {
+    let home = TempDir::new().unwrap();
+    let context = context(home.path(), Default::default());
+    let root = context.resolve_client_path(ClientId::Jcode).unwrap();
+    let paths: Vec<_> = (0..257)
+        .map(|i| root.join(format!("session_{i:03}.json")))
+        .collect();
+    for path in &paths {
+        write(path, b"{}");
+    }
+    let original = capture_local_source_watch_manifest(&context, &options("jcode")).unwrap();
+    for path in &paths[..256] {
+        fs::write(path, b"{ }").unwrap();
+    }
+    let (_, first) = changed_paths(original.verify_changes().unwrap());
+    assert!(Arc::ptr_eq(&original.known, &first.known));
+    assert_eq!(first.overlay.len(), 256);
+    assert!(original.check_known_sources().unwrap());
+    assert!(!first.check_known_sources().unwrap());
+    fs::write(&paths[256], b"{ }").unwrap();
+    let (_, compacted) = changed_paths(first.verify_changes().unwrap());
+    assert!(!Arc::ptr_eq(&first.known, &compacted.known));
+    assert!(compacted.overlay.is_empty());
+    assert!(first.check_known_sources().unwrap());
+    assert!(!compacted.check_known_sources().unwrap());
+    fs::write(&paths[0], b"{  }").unwrap();
+    assert!(compacted.check_known_sources().unwrap());
+    assert!(original.check_known_sources().unwrap());
+}
+
+#[test]
+fn omp_policy_comes_from_selected_scan_tasks() {
+    let home = TempDir::new().unwrap();
+    let context = context(home.path(), Default::default());
+    let root = context.resolve_client_path(ClientId::Omp).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let manifest = capture_local_source_watch_manifest(&context, &options("omp")).unwrap();
+    assert!(manifest
+        .policy_scopes()
+        .iter()
+        .any(|scope| scope.path == root && scope.is_directory && scope.jsonl_only));
+    let mut settings = scanner::ScannerSettings::default();
+    settings
+        .extra_scan_paths
+        .insert("jcode".into(), vec![root.clone()]);
+    let mixed_context = self::context(home.path(), settings);
+    let mixed_options = LocalParseOptions {
+        clients: Some(vec!["omp".into(), "jcode".into()]),
+        ..Default::default()
+    };
+    let mixed = capture_local_source_watch_manifest(&mixed_context, &mixed_options).unwrap();
+    assert!(mixed
+        .policy_scopes()
+        .iter()
+        .any(|scope| scope.path == root && !scope.jsonl_only));
+}
+
+#[cfg(unix)]
+#[test]
+fn omp_policy_preserves_non_jsonl_symlink_target_changes() {
+    let home = TempDir::new().unwrap();
+    let context = context(home.path(), Default::default());
+    let root = context.resolve_client_path(ClientId::Omp).unwrap();
+    let target = root.join("usage.bin");
+    let initial = pi_family_header().to_owned() + &pi_family_row("first", 1, 10);
+    write(&target, initial.as_bytes());
+    std::os::unix::fs::symlink(&target, root.join("session.jsonl")).unwrap();
+    let manifest = capture_local_source_watch_manifest(&context, &options("omp")).unwrap();
+    assert!(
+        manifest.policy_scopes().iter().any(|scope| {
+            !scope.jsonl_only
+                && (scope.path == target || (scope.is_directory && target.starts_with(&scope.path)))
+        }),
+        "events for an admitted source's physical target must not be suppressed"
+    );
+    assert!(!manifest.check_known_sources().unwrap());
+    write(
+        &target,
+        (initial + &pi_family_row("second", 2, 20)).as_bytes(),
+    );
+    assert!(manifest.check_known_sources().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn omp_policy_preserves_cross_root_symlink_target_changes() {
+    let home = TempDir::new().unwrap();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let target_root = home.join("omp-extra");
+    let physical_root = home.join("omp-physical");
+    let directory_alias = home.join("omp-directory-alias");
+    fs::create_dir_all(&physical_root).unwrap();
+    std::os::unix::fs::symlink(&physical_root, &directory_alias).unwrap();
+    let unrelated_root = home.join("omp-unrelated");
+    fs::create_dir_all(&unrelated_root).unwrap();
+    let mut settings = scanner::ScannerSettings::default();
+    settings.extra_scan_paths.insert(
+        "omp".into(),
+        vec![
+            target_root.clone(),
+            directory_alias.clone(),
+            unrelated_root.clone(),
+        ],
+    );
+    let context = context(&home, settings);
+    let alias_root = context.resolve_client_path(ClientId::Omp).unwrap();
+    let target = target_root.join("usage.bin");
+    let initial = pi_family_header().to_owned() + &pi_family_row("first", 1, 10);
+    write(&target, initial.as_bytes());
+    let aliased_target = physical_root.join("usage.bin");
+    write(&aliased_target, initial.as_bytes());
+    fs::create_dir_all(&alias_root).unwrap();
+    std::os::unix::fs::symlink(&target, alias_root.join("session.jsonl")).unwrap();
+    std::os::unix::fs::symlink(&aliased_target, alias_root.join("second.jsonl")).unwrap();
+
+    let manifest = capture_local_source_watch_manifest(&context, &options("omp")).unwrap();
+    assert!(
+        manifest.policy_scopes().iter().any(|scope| {
+            !scope.jsonl_only
+                && (scope.path == target || (scope.is_directory && target.starts_with(&scope.path)))
+        }),
+        "the physical target's events must not be suppressed"
+    );
+    let aliased_event = directory_alias.join("usage.bin");
+    assert!(
+        manifest.policy_scopes().iter().any(|scope| {
+            !scope.jsonl_only
+                && (scope.path == aliased_event
+                    || (scope.is_directory && aliased_event.starts_with(&scope.path)))
+        }),
+        "a selected directory alias must not suppress its target's events"
+    );
+    assert!(manifest.policy_scopes().iter().any(|scope| {
+        scope.path == unrelated_root && scope.is_directory && scope.jsonl_only
+    }));
+    assert!(!manifest.check_known_sources().unwrap());
+    write(
+        &target,
+        (initial.clone() + &pi_family_row("second", 2, 20)).as_bytes(),
+    );
+    assert!(manifest.check_known_sources().unwrap());
+    let updated = capture_local_source_watch_manifest(&context, &options("omp")).unwrap();
+    assert!(!updated.check_known_sources().unwrap());
+    write(
+        &aliased_target,
+        (initial + &pi_family_row("third", 3, 30)).as_bytes(),
+    );
+    assert!(updated.check_known_sources().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn omp_policy_preserves_other_producer_and_dependency_aliases() {
+    for dependency in [false, true] {
+        for directory_alias in [false, true] {
+            let home = TempDir::new().unwrap();
+            let home = fs::canonicalize(home.path()).unwrap();
+            let physical = home.join("physical");
+            let declared = home.join("omp-alias");
+            fs::create_dir_all(&physical).unwrap();
+            std::os::unix::fs::symlink(&physical, &declared).unwrap();
+            let root = if directory_alias { &declared } else { &physical };
+            let mut settings = scanner::ScannerSettings::default();
+            settings.extra_scan_paths.insert("omp".into(), vec![root.clone()]);
+            let context = context(&home, settings);
+            let session = context.resolve_client_path(ClientId::Jcode).unwrap().join("session_one.json");
+            fs::create_dir_all(session.parent().unwrap()).unwrap();
+            let target = physical.join("usage.bin");
+            write(&target, b"{}");
+            if dependency {
+                write(&session, b"{}");
+                std::os::unix::fs::symlink(
+                    &target,
+                    crate::sessions::jcode::jcode_journal_path(&session),
+                ).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&target, &session).unwrap();
+            }
+            let options = LocalParseOptions {
+                clients: Some(vec!["omp".into(), "jcode".into()]),
+                ..Default::default()
+            };
+            let manifest = capture_local_source_watch_manifest(&context, &options).unwrap();
+            assert!(owns(&manifest, &target));
+            for event in [&target, &root.join("usage.bin")] {
+                assert!(manifest.policy_scopes().iter().any(|scope| {
+                    !scope.jsonl_only
+                        && (scope.path == *event
+                            || (scope.is_directory && event.starts_with(&scope.path)))
+                }), "admitted alias event suppressed: dependency={dependency}, directory_alias={directory_alias}, event={event:?}");
+            }
+            assert!(!manifest.check_known_sources().unwrap());
+            write(&target, b"{\"changed\":true}");
+            assert!(manifest.check_known_sources().unwrap());
+        }
+    }
+}
+
+#[test]
 fn verify_changes_rediscovers_topology_new_delete_replace_and_wal() {
     let home = TempDir::new().unwrap();
     let context = context(home.path(), Default::default());
@@ -1313,6 +1512,408 @@ fn targeted_pi_family_matches_full_ingestion() {
                     assert_eq!(fact.tokens.total(), input + 5);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn pi_family_empty_cache_reuses_verified_results_and_recovers_legacy_entries() {
+    for client in [
+        ClientId::Pi,
+        ClientId::Kimchi,
+        ClientId::Senpi,
+        ClientId::Omp,
+    ] {
+        for mode in [
+            crate::LocalUsageSelection::Report,
+            crate::LocalUsageSelection::LocalClients,
+        ] {
+            let home = TempDir::new().unwrap();
+            let context = context(home.path(), Default::default());
+            let root = context.resolve_client_path(client).unwrap().join("project");
+            let empty = root.join("empty.jsonl");
+            let partial = root.join("partial.jsonl");
+            let valid = root.join("valid.jsonl");
+            let sampled_legacy = root.join("sampled-legacy.jsonl");
+            let full_legacy = root.join("full-legacy.jsonl");
+            write(&empty, pi_family_header().as_bytes());
+            write(&partial, b"{\"type\":\"session\"");
+            write(
+                &valid,
+                (pi_family_header().to_owned() + &pi_family_row("valid", 1, 10)).as_bytes(),
+            );
+            for (path, id, input) in [(&sampled_legacy, "sampled", 30), (&full_legacy, "full", 40)]
+            {
+                write(
+                    path,
+                    ("\u{feff}".to_owned() + pi_family_header() + &pi_family_row(id, 1, input))
+                        .as_bytes(),
+                );
+            }
+
+            let identity = crate::message_cache::CacheIdentity::for_client(client);
+            let cache =
+                crate::message_cache::SourceMessageCache::open_from_root(Some(context.usage_dir()));
+            for (path, sampled) in [(&sampled_legacy, true), (&full_legacy, false)] {
+                let fingerprint = if sampled {
+                    crate::message_cache::SourceFingerprint::from_path_samples_only(path)
+                } else {
+                    crate::message_cache::SourceFingerprint::from_path(path)
+                }
+                .unwrap();
+                cache
+                    .write_source(
+                        identity,
+                        path,
+                        fingerprint,
+                        None,
+                        None,
+                        None,
+                        &mut |_| {},
+                        &mut |_, _| Ok(()),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            let facts = |snapshot: &crate::LocalUsageSnapshot| {
+                let mut values: Vec<_> = incremental_rows(snapshot)
+                    .iter()
+                    .map(|message| message.tokens.input)
+                    .collect();
+                values.sort_unstable();
+                values
+            };
+            let first =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert_eq!(
+                facts(&first),
+                vec![10, 30, 40],
+                "{client:?} must recover old empty caches"
+            );
+            let initial_empty = cache.metadata(identity, &empty).unwrap().unwrap();
+            let initial_partial = cache.metadata(identity, &partial).unwrap().unwrap();
+            let second =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            let second_empty = cache.metadata(identity, &empty).unwrap().unwrap();
+            let second_partial = cache.metadata(identity, &partial).unwrap().unwrap();
+            assert_eq!(
+                second_empty.generation, initial_empty.generation,
+                "{client:?} empty result churned"
+            );
+            assert_eq!(
+                second_partial.generation, initial_partial.generation,
+                "{client:?} partial result churned"
+            );
+            assert!(!second_partial.pi_incremental.as_ref().unwrap().resumable);
+            let third =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert_eq!(
+                third.generation(),
+                second.generation(),
+                "{client:?} unchanged scope churned"
+            );
+            assert_eq!(facts(&third), vec![10, 30, 40]);
+
+            write(
+                &empty,
+                (pi_family_header().to_owned() + &pi_family_row("appended", 2, 20)).as_bytes(),
+            );
+            let appended = crate::try_synchronize_local_usage_sources(
+                &context,
+                options(client.as_str()),
+                mode,
+                &third,
+                std::slice::from_ref(&empty),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(facts(&appended), vec![10, 20, 30, 40]);
+            write(
+                &partial,
+                (pi_family_header().to_owned() + &pi_family_row("completed", 3, 50)).as_bytes(),
+            );
+            let completed = crate::try_synchronize_local_usage_sources(
+                &context,
+                options(client.as_str()),
+                mode,
+                &appended,
+                std::slice::from_ref(&partial),
+            )
+            .unwrap()
+            .unwrap();
+            let expected = facts(&completed);
+            assert_eq!(expected, vec![10, 20, 30, 40, 50]);
+            let full =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert_eq!(facts(&full), expected);
+        }
+    }
+}
+
+#[test]
+fn pi_family_empty_cache_detects_unsampled_same_metadata_changes() {
+    for client in [
+        ClientId::Pi,
+        ClientId::Kimchi,
+        ClientId::Senpi,
+        ClientId::Omp,
+    ] {
+        for mode in [
+            crate::LocalUsageSelection::Report,
+            crate::LocalUsageSelection::LocalClients,
+        ] {
+            let home = TempDir::new().unwrap();
+            let context = context(home.path(), Default::default());
+            let source = context
+                .resolve_client_path(client)
+                .unwrap()
+                .join("project/masked.jsonl");
+            let record = pi_family_row("masked", 1, 55);
+            let offset = pi_family_header().len() + 16_384;
+            let initial = pi_family_header().to_owned()
+                + &"\n".repeat(16_384)
+                + &" ".repeat(record.len() - 1)
+                + "\n"
+                + &"\n".repeat(120_000);
+            write(&source, initial.as_bytes());
+            let sample =
+                crate::message_cache::SourceFingerprint::from_path_samples_only(&source).unwrap();
+            assert!(crate::message_cache::sample_offsets(initial.len() as u64)
+                .iter()
+                .all(|(start, len)| *start + *len as u64 <= offset as u64
+                    || *start >= (offset + record.len()) as u64));
+            let initial_snapshot =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert!(incremental_rows(&initial_snapshot).is_empty());
+            let modified = fs::metadata(&source).unwrap().modified().unwrap();
+            let mut rewritten = initial.into_bytes();
+            rewritten[offset..offset + record.len()].copy_from_slice(record.as_bytes());
+            fs::write(&source, rewritten).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            assert_eq!(
+                crate::message_cache::SourceFingerprint::from_path_samples_only(&source).unwrap(),
+                sample,
+                "the correction must preserve sampled metadata and bytes",
+            );
+            let updated =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            let rows = incremental_rows(&updated);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].tokens.input, 55);
+        }
+    }
+}
+
+#[test]
+fn combined_scan_preserves_late_nested_discovery_and_claude_aliases() {
+    for mode in [
+        crate::LocalUsageSelection::Report,
+        crate::LocalUsageSelection::LocalClients,
+    ] {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join(".claude/projects");
+        let mut settings = scanner::ScannerSettings::default();
+        settings
+            .extra_scan_paths
+            .insert("codex".into(), vec![root.clone()]);
+        let context = context(home.path(), settings);
+        let first_path = root.join("project/first.jsonl");
+        write(&first_path, incremental_claude_row("first", 10).as_bytes());
+        let options = LocalParseOptions {
+            clients: Some(vec!["claude".into(), "codex".into()]),
+            ..Default::default()
+        };
+        let (_manifest, scan) = prepare_local_source_watch_manifest(&context, &options).unwrap();
+        let late = root.join("new/nested/late.jsonl");
+        write(&late, incremental_claude_row("late", 20).as_bytes());
+        let (old, _) = crate::ingest_local_usage_with_scan(
+            &context,
+            options.clients.as_ref().unwrap(),
+            None,
+            mode,
+            false,
+            Some(scan),
+        )
+        .unwrap();
+        // LocalClients intentionally performs a later Claude-only ownership scan.
+        let expected = if mode == crate::LocalUsageSelection::LocalClients {
+            30
+        } else {
+            10
+        };
+        assert_eq!(
+            incremental_rows(&old)
+                .iter()
+                .map(|row| row.tokens.input)
+                .sum::<i64>(),
+            expected
+        );
+        let (_, combined) =
+            crate::synchronize_local_usage_with_manifest(&context, options.clone(), mode).unwrap();
+        let full = crate::synchronize_local_usage(&context, options, mode).unwrap();
+        let sum = |snapshot: &crate::LocalUsageSnapshot| {
+            incremental_rows(snapshot)
+                .iter()
+                .map(|row| row.tokens.input)
+                .sum::<i64>()
+        };
+        assert_eq!(sum(&combined), 30);
+        assert_eq!(sum(&full), 30);
+    }
+}
+
+#[test]
+fn cli_empty_source_recovers_usage_from_wal() {
+    for mode in [
+        crate::LocalUsageSelection::Report,
+        crate::LocalUsageSelection::LocalClients,
+    ] {
+        let home = TempDir::new().unwrap();
+        let context = context(home.path(), Default::default());
+        let source = context
+            .resolve_client_path(ClientId::AntigravityCli)
+            .unwrap()
+            .join("session.db");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let db = Connection::open(&source).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE gen_metadata(idx INTEGER, data BLOB); CREATE TABLE steps(step_type INTEGER, metadata BLOB); CREATE TABLE trajectory_metadata_blob(data BLOB);").unwrap();
+        let first =
+            crate::synchronize_local_usage(&context, options("antigravity-cli"), mode).unwrap();
+        assert!(incremental_rows(&first).is_empty());
+        // protobuf: gen_metadata.chatModel.usage.input = 55
+        let blob: &[u8] = &[0x0a, 0x04, 0x22, 0x02, 0x10, 55];
+        db.execute("INSERT INTO gen_metadata VALUES(1, ?1)", [blob])
+            .unwrap();
+        let next =
+            crate::synchronize_local_usage(&context, options("antigravity-cli"), mode).unwrap();
+        assert_eq!(
+            incremental_rows(&next)
+                .iter()
+                .map(|row| row.tokens.input)
+                .sum::<i64>(),
+            55
+        );
+    }
+}
+
+#[test]
+fn non_pi_empty_sources_reparse_without_generation_churn() {
+    for client in [
+        ClientId::Antigravity,
+        ClientId::AntigravityCli,
+        ClientId::Grok,
+    ] {
+        for mode in [
+            crate::LocalUsageSelection::Report,
+            crate::LocalUsageSelection::LocalClients,
+        ] {
+            let home = TempDir::new().unwrap();
+            let context = context(home.path(), Default::default());
+            let root = context.resolve_client_path(client).unwrap();
+            let source = match client {
+                ClientId::Antigravity => root.join("empty.jsonl"),
+                ClientId::AntigravityCli => root.join("empty.db"),
+                ClientId::Grok => root.join("session/updates.jsonl"),
+                _ => unreachable!(),
+            };
+            if client == ClientId::AntigravityCli {
+                fs::create_dir_all(source.parent().unwrap()).unwrap();
+                let db = Connection::open(&source).unwrap();
+                db.execute_batch("CREATE TABLE gen_metadata(idx INTEGER, data BLOB); CREATE TABLE steps(step_type INTEGER, metadata BLOB); CREATE TABLE trajectory_metadata_blob(data BLOB);").unwrap();
+            } else {
+                write(&source, b"{}\n");
+            }
+            let identity = crate::message_cache::CacheIdentity::for_client(client);
+            let cache =
+                crate::message_cache::SourceMessageCache::open_from_root(Some(context.usage_dir()));
+            let first =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert!(incremental_rows(&first).is_empty());
+            let generation = cache
+                .metadata(identity, &source)
+                .unwrap()
+                .unwrap()
+                .generation;
+            for _ in 0..2 {
+                let next = crate::synchronize_local_usage(&context, options(client.as_str()), mode)
+                    .unwrap();
+                assert!(incremental_rows(&next).is_empty());
+                assert_eq!(
+                    cache
+                        .metadata(identity, &source)
+                        .unwrap()
+                        .unwrap()
+                        .generation,
+                    generation,
+                    "{client:?} {mode:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_pi_empty_file_reparse_recovers_unsampled_same_metadata_usage() {
+    for client in [ClientId::Antigravity, ClientId::Grok] {
+        for mode in [
+            crate::LocalUsageSelection::Report,
+            crate::LocalUsageSelection::LocalClients,
+        ] {
+            let home = TempDir::new().unwrap();
+            let context = context(home.path(), Default::default());
+            let root = context.resolve_client_path(client).unwrap();
+            let source = if client == ClientId::Grok {
+                root.join("session/updates.jsonl")
+            } else {
+                root.join("empty.jsonl")
+            };
+            let record = if client == ClientId::Grok {
+                "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"turn_completed\",\"usage\":{\"inputTokens\":55}},\"_meta\":{\"agentTimestampMs\":1700000000000}}}\n"
+            } else {
+                "{\"type\":\"usage\",\"sessionId\":\"s\",\"timestamp\":1700000000000,\"modelId\":\"gemini\",\"input\":55}\n"
+            };
+            let offset = 16_384;
+            let initial =
+                "\n".repeat(offset) + &" ".repeat(record.len() - 1) + "\n" + &"\n".repeat(120_000);
+            write(&source, initial.as_bytes());
+            let sample =
+                crate::message_cache::SourceFingerprint::from_path_samples_only(&source).unwrap();
+            assert!(crate::message_cache::sample_offsets(initial.len() as u64)
+                .iter()
+                .all(|(start, len)| *start + *len as u64 <= offset as u64
+                    || *start >= (offset + record.len()) as u64));
+            let first =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert!(incremental_rows(&first).is_empty());
+            let modified = fs::metadata(&source).unwrap().modified().unwrap();
+            let mut bytes = initial.into_bytes();
+            bytes[offset..offset + record.len()].copy_from_slice(record.as_bytes());
+            fs::write(&source, bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&source)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            assert_eq!(
+                crate::message_cache::SourceFingerprint::from_path_samples_only(&source).unwrap(),
+                sample
+            );
+            let next =
+                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            assert_eq!(
+                incremental_rows(&next)
+                    .iter()
+                    .map(|row| row.tokens.input)
+                    .sum::<i64>(),
+                55,
+                "{client:?} {mode:?}"
+            );
         }
     }
 }

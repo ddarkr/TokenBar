@@ -445,6 +445,7 @@ pub(crate) struct QueryState {
     report_reused: std::cell::Cell<bool>,
     complete_sources: std::cell::Cell<Option<(i64, i64, u64)>>,
     seeded_cache_descriptors: std::cell::Cell<bool>,
+    inherited_scope: std::cell::Cell<Option<i64>>,
     #[cfg(test)]
     completeness_checks: std::cell::Cell<u64>,
 }
@@ -632,13 +633,14 @@ impl QueryState {
             report_reused: std::cell::Cell::new(false),
             complete_sources: std::cell::Cell::new(None),
             seeded_cache_descriptors: std::cell::Cell::new(false),
+            inherited_scope: std::cell::Cell::new(None),
             #[cfg(test)]
             completeness_checks: std::cell::Cell::new(0),
         })
     }
     fn read_store_epoch(db: &Connection) -> Result<Option<[u8; 16]>, String> {
-        db.query_row(
-            "SELECT value FROM sq_meta WHERE key='store_epoch'",
+        db.prepare_cached("SELECT value FROM sq_meta WHERE key='store_epoch'")
+        .and_then(|mut statement| statement.query_row(
             [],
             |row| {
                 let value = row.get_ref(0)?;
@@ -655,7 +657,7 @@ impl QueryState {
                     )),
                 }
             },
-        )
+        ))
         .optional()
         .map_err(|_| "usage store epoch is invalid; previous generations retained".into())
     }
@@ -679,8 +681,11 @@ impl QueryState {
             .get()
             .ok_or("source publication has no staged scope")?;
         let active: bool = db
-            .query_row(
+            .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM sq_scope_generations WHERE id=?1 AND complete=0)",
+            )
+            .map_err(|error| error.to_string())?
+            .query_row(
                 [generation],
                 |row| row.get(0),
             )
@@ -726,6 +731,7 @@ impl QueryState {
             DELETE FROM sq_scopes WHERE current_generation IS NULL AND NOT EXISTS(SELECT 1 FROM sq_scope_generations g WHERE g.scope_id=sq_scopes.id);").map_err(|error|error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())?;
         self.pending_scope.set(Some(generation));
+        self.inherited_scope.set(None);
         self.pending_mode.set(mode);
         Ok(UsageSnapshot {
             root: root.to_path_buf(),
@@ -875,33 +881,104 @@ impl QueryState {
         Ok(true)
     }
 
-    /// Pin prior cache descriptors in one commit before reading any sources.
-    /// This is opt-in for full discovery, never the incremental-copy path.
+    /// Inherit only a cache-only current scope; other descriptor kinds use the
+    /// ordinary staging path. No WAL snapshot is held across source parsing.
     pub(crate) fn seed_cache_descriptors(&self) -> Result<(), String> {
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(|error| error.to_string())?;
-        let generation = self.admit_staging(&transaction)?;
-        transaction
-            .execute(
-                "UPDATE temp.sq_sources SET seeded_seen=0 WHERE seeded_seen!=0",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
-        transaction.execute(
-            "INSERT INTO sq_scope_source_pins(scope_generation,kind,lane,source_order,path,cache_source_id,cache_generation,generation,tag,headless,workspace,workspace_label,phase)
-             SELECT ?1,s.kind,s.lane,s.source_order,s.path,s.cache_source_id,s.cache_generation,s.generation,s.tag,s.headless,s.workspace,s.workspace_label,s.phase
-             FROM sq_scope_sources s
-             JOIN sq_scopes owner ON owner.current_generation=s.scope_generation
-             JOIN sq_scope_generations staged ON staged.scope_id=owner.id
-             WHERE staged.id=?1 AND s.kind='cache'",
-            [generation],
         ).map_err(|error| error.to_string())?;
+        let generation = self.admit_staging(&transaction)?;
+        transaction.execute("UPDATE temp.sq_sources SET seeded_seen=0 WHERE seeded_seen!=0", [])
+            .map_err(|error| error.to_string())?;
+        let base: Option<i64> = transaction.query_row(
+            "SELECT s.current_generation FROM sq_scope_generations g JOIN sq_scopes s ON s.id=g.scope_id
+             WHERE g.id=?1 AND s.current_generation IS NOT NULL
+               AND EXISTS(SELECT 1 FROM sq_scope_source_current c WHERE c.scope_id=s.id)
+               AND NOT EXISTS(SELECT 1 FROM sq_scope_source_current c WHERE c.scope_id=s.id AND c.kind!='cache')",
+            [generation], |row| row.get(0),
+        ).optional().map_err(|error| error.to_string())?;
+        if base.is_none() {
+            transaction.execute(
+                "INSERT INTO sq_scope_source_pins
+                 SELECT ?1,s.kind,s.lane,s.source_order,s.path,s.cache_source_id,s.cache_generation,s.generation,s.tag,s.headless,s.workspace,s.workspace_label,s.phase
+                 FROM sq_scope_sources s JOIN sq_scopes owner ON owner.current_generation=s.scope_generation
+                 JOIN sq_scope_generations staged ON staged.scope_id=owner.id
+                 WHERE staged.id=?1 AND s.kind='cache'", [generation],
+            ).map_err(|error| error.to_string())?;
+        }
         transaction.commit().map_err(|error| error.to_string())?;
+        self.inherited_scope.set(base);
         self.seeded_cache_descriptors.set(true);
         Ok(())
+    }
+
+    // The presence of pins, not a process-local flag, records promotion: a
+    // source writer can roll its transaction back after invoking the callback.
+    fn inherited_base_on(&self, db: &Connection, generation: i64) -> Result<Option<i64>, String> {
+        let Some(base) = self.inherited_scope.get() else { return Ok(None) };
+        let pinned: bool = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sq_scope_source_pins WHERE scope_generation=?1)",
+        ).map_err(|error| error.to_string())?
+         .query_row([generation], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if pinned { return Ok(None); }
+        let current: bool = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sq_scope_generations g JOIN sq_scopes s ON s.id=g.scope_id
+             WHERE g.id=?1 AND s.current_generation=?2)",
+        ).map_err(|error| error.to_string())?
+         .query_row(params![generation, base], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if !current {
+            return Err("inherited usage scope was replaced; synchronize and reissue".into());
+        }
+        Ok(Some(base))
+    }
+
+    fn promote_inherited_on(&self, db: &Connection, generation: i64) -> Result<(), String> {
+        if db.is_autocommit() {
+            return Err("scope inheritance promotion requires a transaction".into());
+        }
+        if let Some(base) = self.inherited_base_on(db, generation)? {
+            db.execute(
+                "INSERT INTO sq_scope_source_pins
+                 SELECT ?1,kind,lane,source_order,path,cache_source_id,cache_generation,generation,tag,headless,workspace,workspace_label,phase
+                 FROM sq_scope_sources WHERE scope_generation=?2 AND kind='cache'",
+                params![generation, base],
+            ).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn identical_cache_on(&self, db: &Connection, generation: i64, path: &[u8],
+        metadata: &CachedSourceMetadata, lane: &str, index: usize, phase: i32,
+        tag: bool, headless: bool) -> Result<bool, String> {
+        let base = self.inherited_base_on(db, generation)?;
+        let source = base.unwrap_or(generation);
+        let sql = if base.is_some() {
+            "SELECT EXISTS(SELECT 1 FROM sq_scopes owner
+             JOIN sq_scope_source_current s ON s.scope_id=owner.id
+             JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation
+             WHERE owner.current_generation=?1 AND s.kind='cache' AND s.lane=?2 AND s.source_order=?3
+               AND s.path=?4 AND s.cache_source_id=?5 AND s.cache_generation=?6
+               AND s.phase=?7 AND s.tag=?8 AND s.headless=?9
+               AND s.generation IS NULL AND s.workspace IS NULL AND s.workspace_label IS NULL
+               AND NOT EXISTS(SELECT 1 FROM sq_scope_source_pins observed
+                   WHERE observed.scope_generation=?10 AND observed.lane=s.lane
+                     AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy')))"
+        } else {
+            "SELECT EXISTS(SELECT 1 FROM sq_scope_source_pins s
+             JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation
+             WHERE s.scope_generation=?1 AND s.kind='cache' AND s.lane=?2 AND s.source_order=?3
+               AND s.path=?4 AND s.cache_source_id=?5 AND s.cache_generation=?6
+               AND s.phase=?7 AND s.tag=?8 AND s.headless=?9
+               AND s.generation IS NULL AND s.workspace IS NULL AND s.workspace_label IS NULL
+               AND NOT EXISTS(SELECT 1 FROM sq_scope_source_pins observed
+                   WHERE observed.scope_generation=?10 AND observed.lane=s.lane
+                     AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy')))"
+        };
+        db.prepare_cached(sql).map_err(|error| error.to_string())?
+         .query_row(params![source,lane,index as i64,path,metadata.source_id,metadata.generation,phase,tag,headless,generation], |row| row.get(0))
+         .map_err(|error| error.to_string())
     }
 
     fn mark_cache_seen(&self, lane: &str, index: usize) -> Result<(), String> {
@@ -930,6 +1007,20 @@ impl QueryState {
         )
         .map_err(|error| error.to_string())?;
         let generation = self.admit_staging(&transaction)?;
+        let base = self.inherited_base_on(&transaction, generation)?;
+        let mut promoted = base.is_none();
+        if let Some(base) = base {
+            let missing: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sq_scope_sources s WHERE s.scope_generation=?1
+                 AND NOT EXISTS(SELECT 1 FROM temp.sq_sources seen WHERE seen.lane=s.lane
+                    AND seen.source_order=s.source_order AND seen.seeded_seen=1))",
+                [base], |row| row.get(0),
+            ).map_err(|error| error.to_string())?;
+            if missing {
+                self.promote_inherited_on(&transaction, generation)?;
+                promoted = true;
+            }
+        }
         transaction
             .execute(
                 "DELETE FROM sq_scope_source_pins AS s WHERE s.scope_generation=?1 AND s.kind='cache'
@@ -939,6 +1030,7 @@ impl QueryState {
             )
             .map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())?;
+        if promoted { self.inherited_scope.set(None); }
         self.seeded_cache_descriptors.set(false);
         Ok(())
     }
@@ -961,35 +1053,9 @@ impl QueryState {
         let encoded = bincode::options()
             .serialize(&crate::message_cache::CachedPath::from_path(path))
             .map_err(|error| error.to_string())?;
-        let identical: bool = admission
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM sq_scope_sources s
-             JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation
-             WHERE s.scope_generation=?1 AND s.kind='cache' AND s.lane=?2 AND s.source_order=?3
-               AND s.path=?4 AND s.cache_source_id=?5 AND s.cache_generation=?6
-               AND s.phase=?7 AND s.tag=?8 AND s.headless=?9
-               AND s.generation IS NULL AND s.workspace IS NULL AND s.workspace_label IS NULL
-               AND NOT EXISTS(SELECT 1 FROM sq_scope_sources observed
-                   WHERE observed.scope_generation=s.scope_generation AND observed.lane=s.lane
-                     AND observed.source_order=s.source_order
-                     AND observed.kind IN ('observed','observed-legacy')))",
-            )
-            .map_err(|error| error.to_string())?
-            .query_row(
-                params![
-                    generation,
-                    lane,
-                    index as i64,
-                    encoded,
-                    metadata.source_id,
-                    metadata.generation,
-                    phase,
-                    tag,
-                    headless
-                ],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
+        let identical = self.identical_cache_on(
+            &admission, generation, &encoded, metadata, lane, index, phase, tag, headless,
+        )?;
         if identical {
             admission.commit().map_err(|error| error.to_string())?;
             return self.mark_cache_seen(lane, index);
@@ -1047,6 +1113,10 @@ impl QueryState {
                     .into(),
             );
         }
+        if self.identical_cache_on(db, generation, &path, metadata, lane, index, phase, tag, headless)? {
+            return self.mark_cache_seen(lane, index);
+        }
+        self.promote_inherited_on(db, generation)?;
         db.prepare_cached(
             "DELETE FROM sq_scope_source_pins WHERE scope_generation=?1 AND kind='cache' AND lane=?2 AND source_order=?3",
         ).map_err(|error| error.to_string())?
@@ -1093,6 +1163,7 @@ impl QueryState {
             return Err("retained cache registration requires a transaction".into());
         }
         let generation = self.admit_staging(db)?;
+        self.promote_inherited_on(db, generation)?;
         let path = bincode::options()
             .serialize(&crate::message_cache::CachedPath::from_path(path))
             .map_err(|error| error.to_string())?;
@@ -1146,11 +1217,22 @@ impl QueryState {
         index: usize,
         key: i64,
     ) -> Result<(), String> {
+        let transaction = if db.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
         let generation = self.admit_staging(db)?;
+        self.promote_inherited_on(db, generation)?;
         let path = bincode::options()
             .serialize(&crate::message_cache::CachedPath::from_path(path))
             .map_err(|error| error.to_string())?;
-        db.execute("INSERT INTO sq_scope_source_pins(scope_generation,kind,lane,source_order,path,generation,tag,headless,phase) VALUES(?1,?2,'opencode',?3,?4,?5,0,0,0)",params![generation,if sqlite {"opencode-sqlite"}else{"opencode-json"},index as i64,path,key]).map(|_|()).map_err(|error|error.to_string())
+        db.execute("INSERT INTO sq_scope_source_pins(scope_generation,kind,lane,source_order,path,generation,tag,headless,phase) VALUES(?1,?2,'opencode',?3,?4,?5,0,0,0)",params![generation,if sqlite {"opencode-sqlite"}else{"opencode-json"},index as i64,path,key]).map_err(|error|error.to_string())?;
+        if let Some(transaction) = transaction {
+            transaction.commit().map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn set_workspace_reference(
@@ -1160,8 +1242,14 @@ impl QueryState {
         key: &Option<String>,
         label: &Option<String>,
     ) -> Result<(), String> {
-        if let Some(generation) = self.pending_scope.get() {
-            self.db.execute("UPDATE sq_scope_source_pins SET workspace=?4,workspace_label=?5 WHERE scope_generation=?1 AND lane=?2 AND source_order=?3",params![generation,lane,index as i64,bincode::serialize(key).map_err(|error|error.to_string())?,bincode::serialize(label).map_err(|error|error.to_string())?]).map_err(|error|error.to_string())?;
+        if self.pending_scope.get().is_some() {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                &self.db, rusqlite::TransactionBehavior::Immediate,
+            ).map_err(|error| error.to_string())?;
+            let generation = self.admit_staging(&transaction)?;
+            self.promote_inherited_on(&transaction, generation)?;
+            transaction.execute("UPDATE sq_scope_source_pins SET workspace=?4,workspace_label=?5 WHERE scope_generation=?1 AND lane=?2 AND source_order=?3",params![generation,lane,index as i64,bincode::serialize(key).map_err(|error|error.to_string())?,bincode::serialize(label).map_err(|error|error.to_string())?]).map_err(|error|error.to_string())?;
+            transaction.commit().map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -1176,12 +1264,14 @@ impl QueryState {
 
     fn publish_inner(&self, snapshot: &mut UsageSnapshot, prepare: bool) -> Result<(), String> {
         self.finish_seeded_cache_descriptors()?;
+        let staged_generation = snapshot.generation;
         self.db
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|error| error.to_string())?;
         let result = (|| {
-            self.admit_staging(&self.db)?;
-            crate::validate_scope_source_generations(&self.db, snapshot.generation)?;
+            let staged = self.admit_staging(&self.db)?;
+            let inherited = self.inherited_base_on(&self.db, staged)?;
+            crate::validate_scope_source_generations(&self.db, inherited.unwrap_or(snapshot.generation))?;
             let previous: Option<i64> = self
                 .db
                 .query_row(
@@ -1197,14 +1287,14 @@ impl QueryState {
                             .into(),
                     );
                 }
-                let projection="kind,lane,source_order,path,cache_source_id,cache_generation,generation,tag,headless,workspace,workspace_label,phase";
-                let sql=format!("SELECT NOT EXISTS(SELECT {projection} FROM sq_scope_sources WHERE scope_generation=?1 EXCEPT SELECT {projection} FROM sq_scope_sources WHERE scope_generation=?2) AND NOT EXISTS(SELECT {projection} FROM sq_scope_sources WHERE scope_generation=?2 EXCEPT SELECT {projection} FROM sq_scope_sources WHERE scope_generation=?1)");
-                let same: bool = self
-                    .db
-                    .query_row(&sql, params![previous, snapshot.generation], |row| {
-                        row.get(0)
-                    })
-                    .map_err(|error| error.to_string())?;
+                let same = if inherited == Some(previous) {
+                    true
+                } else {
+                    let projection="kind,lane,source_order,path,cache_source_id,cache_generation,generation,tag,headless,workspace,workspace_label,phase";
+                    let sql=format!("SELECT NOT EXISTS(SELECT {projection} FROM sq_scope_sources WHERE scope_generation=?1 EXCEPT SELECT {projection} FROM sq_scope_sources WHERE scope_generation=?2) AND NOT EXISTS(SELECT {projection} FROM sq_scope_sources WHERE scope_generation=?2 EXCEPT SELECT {projection} FROM sq_scope_sources WHERE scope_generation=?1)");
+                    self.db.query_row(&sql, params![previous, snapshot.generation], |row| row.get(0))
+                        .map_err(|error| error.to_string())?
+                };
                 if same {
                     self.db
                         .execute(
@@ -1240,6 +1330,15 @@ impl QueryState {
                         [snapshot.generation],
                     )
                     .map_err(|error| error.to_string())?;
+            }
+            // Both the previous current descriptors and staged pins are visible
+            // here, so index reuse can compare them without copying the former.
+            if snapshot.mode == SelectionMode::LocalClients {
+                self.build_local_index(snapshot)?;
+            } else {
+                self.build_report_index_for_publish(snapshot)?;
+            }
+            if self.pending_scope.get() == Some(snapshot.generation) {
                 crate::store_query_sources::publish_sources_on(&self.db, snapshot.generation)?;
                 self.db
                     .execute(
@@ -1247,11 +1346,6 @@ impl QueryState {
                         params![snapshot.scope, snapshot.generation],
                     )
                     .map_err(|error| error.to_string())?;
-            }
-            if snapshot.mode == SelectionMode::LocalClients {
-                self.build_local_index(snapshot)?;
-            } else {
-                self.build_report_index_for_publish(snapshot)?;
             }
             // Dynamic origins are recorded by the ingest owner before publish
             // (staged rows visible); completion itself is this COMMIT.
@@ -1319,6 +1413,7 @@ impl QueryState {
         })();
         if result.is_err() {
             let _ = self.db.execute_batch("ROLLBACK");
+            snapshot.generation = staged_generation;
         } else {
             self.pending_scope.set(None);
         }
@@ -1389,8 +1484,10 @@ impl QueryState {
         self.completeness_checks
             .set(self.completeness_checks.get() + 1);
         crate::message_cache::validate_scope_metadata_on(&self.db, snapshot.generation)?;
+        // Empty streams need only an existence check. Nonempty counts keep
+        // the narrow covering index instead of scanning canonical payload pages.
         let missing: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sq_scope_sources s LEFT JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation WHERE s.scope_generation=?1 AND s.kind IN ('cache','observed','observed-legacy') AND (v.source_id IS NULL OR v.message_count!=(SELECT COUNT(*) FROM mc_logical_storage st JOIN mc_rows r INDEXED BY mc_rows_time ON r.source_id=st.source_id AND r.generation=st.row_generation AND r.ordinal<st.row_count WHERE st.source_id=s.cache_source_id AND st.generation=s.cache_generation)))",
+            "SELECT EXISTS(SELECT 1 FROM sq_scope_sources s LEFT JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation WHERE s.scope_generation=?1 AND s.kind IN ('cache','observed','observed-legacy') AND (v.source_id IS NULL OR v.message_count!=CASE WHEN v.message_count=0 THEN EXISTS(SELECT 1 FROM mc_logical_storage st JOIN mc_rows r ON r.source_id=st.source_id AND r.generation=st.row_generation AND r.ordinal<st.row_count WHERE st.source_id=s.cache_source_id AND st.generation=s.cache_generation) ELSE (SELECT COUNT(*) FROM mc_logical_storage st JOIN mc_rows r INDEXED BY mc_rows_time ON r.source_id=st.source_id AND r.generation=st.row_generation AND r.ordinal<st.row_count WHERE st.source_id=s.cache_source_id AND st.generation=s.cache_generation) END))",
             [snapshot.generation], |row| row.get(0),
         ).map_err(|error| error.to_string())?;
         if missing {
@@ -1715,7 +1812,7 @@ impl QueryState {
         only_cc: bool,
     ) -> Result<(), String> {
         crate::message_cache::install_logical_views_on(&self.db)?;
-        let gate = "SELECT EXISTS(SELECT 1 FROM sq_scope_sources s LEFT JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation WHERE s.scope_generation=?1 AND s.kind IN ('cache','observed','observed-legacy') AND (s.lane IN ('claude','codex'))=?2 AND (v.source_id IS NULL OR v.message_count!=(SELECT COUNT(*) FROM mc_logical_storage st JOIN mc_rows r INDEXED BY mc_rows_time ON r.source_id=st.source_id AND r.generation=st.row_generation AND r.ordinal<st.row_count WHERE st.source_id=s.cache_source_id AND st.generation=s.cache_generation)))";
+        let gate = "SELECT EXISTS(SELECT 1 FROM sq_scope_sources s LEFT JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation WHERE s.scope_generation=?1 AND s.kind IN ('cache','observed','observed-legacy') AND (s.lane IN ('claude','codex'))=?2 AND (v.source_id IS NULL OR v.message_count!=CASE WHEN v.message_count=0 THEN EXISTS(SELECT 1 FROM mc_logical_storage st JOIN mc_rows r ON r.source_id=st.source_id AND r.generation=st.row_generation AND r.ordinal<st.row_count WHERE st.source_id=s.cache_source_id AND st.generation=s.cache_generation) ELSE (SELECT COUNT(*) FROM mc_logical_storage st JOIN mc_rows r INDEXED BY mc_rows_time ON r.source_id=st.source_id AND r.generation=st.row_generation AND r.ordinal<st.row_count WHERE st.source_id=s.cache_source_id AND st.generation=s.cache_generation) END))";
         let missing: bool = self
             .db
             .query_row(gate, params![snapshot.generation, only_cc], |row| {
@@ -2247,8 +2344,8 @@ impl QueryState {
     }
 
     pub(crate) fn buffer_output(&self, message: &UnifiedMessage) -> Result<(), String> {
-        // Callbacks may buffer while another read owns rows on this
-        // connection, so this stays outside any explicit transaction.
+        // Buffered folds batch these TEMP writes after detaching the canonical
+        // reader, then commit the completed buffer before external sink calls.
         self.db
             .prepare_cached("INSERT INTO sq_output(timestamp,payload) VALUES(?1,?2)")
             .map_err(|error| error.to_string())?
@@ -2519,6 +2616,8 @@ pub(crate) fn carry_absent_durable_sources(
     let transaction =
         rusqlite::Transaction::new_unchecked(&query.db, rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+    let generation = query.admit_staging(&transaction)?;
+    query.promote_inherited_on(&transaction, generation)?;
     for lane in lanes {
         let cohorts = grouped.remove(&lane).unwrap_or_default();
         if cohorts.is_empty() {
@@ -2714,6 +2813,15 @@ fn source_ownership_digest(
     Ok(hasher.finalize().to_vec())
 }
 
+// Only a current Pi parse state proves an empty cache was produced by the
+// current parser; legacy empty entries can hide usage even at the same fingerprint.
+fn pi_family_cache_reusable(metadata: &CachedSourceMetadata) -> bool {
+    metadata.message_count != 0
+        || metadata.pi_incremental.as_ref().is_some_and(|state| {
+            state.prefix_hash != [0; 32] && state.prefix_hash == metadata.fingerprint.content_hash
+        })
+}
+
 pub(crate) fn cache_hit(
     cache: &SourceMessageCache,
     identity: CacheIdentity,
@@ -2723,7 +2831,10 @@ pub(crate) fn cache_hit(
 ) -> Result<Option<CachedSourceMetadata>, String> {
     Ok(cache.metadata(identity, path)?.filter(|metadata| {
         fingerprint.is_some_and(|fingerprint| metadata.fingerprint == *fingerprint)
-            && (allow_empty || metadata.message_count != 0)
+            && (metadata.message_count != 0
+                || (allow_empty
+                    && (!matches!(identity.namespace, "pi" | "kimchi" | "senpi" | "omp")
+                        || pi_family_cache_reusable(metadata))))
     }))
 }
 
@@ -2806,8 +2917,27 @@ pub(crate) fn stage_pi_source(
 ) -> Result<(), String> {
     let fingerprint = before.ok_or_else(|| "Pi source fingerprint unavailable; previous scope retained".to_string())?;
     let cached = cache.metadata(identity, path)?;
-    if let Some(metadata) = cached.as_ref().filter(|metadata| metadata.message_count != 0 && metadata.fingerprint == fingerprint) {
-        return stage_cached(query, cache, identity, path, metadata, identity.namespace, index, 0, tag, false);
+    if let Some(metadata) = cached.as_ref().filter(|metadata| {
+        pi_family_cache_reusable(metadata) && metadata.fingerprint == fingerprint
+    }) {
+        // Empty sources retain their existing Report cold phase: they have no
+        // winners, and targeted copies must agree with full rediscovery.
+        return stage_cached(
+            query,
+            cache,
+            identity,
+            path,
+            metadata,
+            identity.namespace,
+            index,
+            if metadata.message_count == 0 {
+                phase
+            } else {
+                0
+            },
+            tag,
+            false,
+        );
     }
     let append = cached.as_ref().filter(|metadata| metadata.retained_count == 0
         && metadata.fallback_count == 0
@@ -2868,7 +2998,17 @@ fn pi_source_fingerprint_for_scan(
     path: &Path,
     classify_only: bool,
 ) -> Result<Option<SourceFingerprint>, String> {
-    let cached = cache.metadata(identity, path)?.filter(|metadata| metadata.message_count != 0);
+    let cached = cache
+        .metadata(identity, path)?
+        .filter(pi_family_cache_reusable);
+    if cached
+        .as_ref()
+        .is_some_and(|metadata| metadata.message_count == 0)
+    {
+        // An empty result must not hide a same-size, same-mtime edit outside
+        // sampled regions. Verify its complete contents before reusing it.
+        return Ok(SourceFingerprint::from_path(path));
+    }
     let previous = cached.as_ref().map(|metadata| &metadata.fingerprint);
     let status = if classify_only {
         SourceFingerprint::check_path_samples_only(path, previous)
@@ -2902,11 +3042,22 @@ pub(crate) fn ingest_pi_sources(
     paths: &[std::path::PathBuf],
     mode: SelectionMode,
 ) -> Result<(), String> {
-    ingest_sources_inner(query, cache, identity, paths, identity.namespace, mode,
-        &|cache, path, classify_only| pi_source_fingerprint_for_scan(cache, identity, path, classify_only), &|_| true, false,
+    ingest_sources_inner(
+        query,
+        cache,
+        identity,
+        paths,
+        identity.namespace,
+        mode,
+        &|cache, path, classify_only| {
+            pi_source_fingerprint_for_scan(cache, identity, path, classify_only)
+        },
+        &|_| true,
+        true,
         |query, cache, path, before, index, phase, tag| {
             stage_pi_source(query, cache, identity, path, before, index, phase, tag)
-        })
+        },
+    )
 }
 
 /// Stream one source into the cache without ever holding its messages in a
@@ -3381,11 +3532,21 @@ where
         );
     for (index, path) in paths.iter().enumerate() {
         // Report misses are re-observed before their cold pass; classification
-        // must not hash a whole changed Pi-family source only to discard it.
+        // may use bounded samples rather than hash a changed source twice.
         let before = fingerprint(cache, path, hit_first)?;
         let hit = cache_hit(cache, identity, path, before.as_ref(), allow_empty)?;
         query.classify(lane, index, hit.is_none())?;
         if let Some(metadata) = hit {
+            // Pi-family empty sources remain in their original cold phase,
+            // even when their verified empty parse is reused.
+            let phase = if hit_first
+                && metadata.message_count == 0
+                && matches!(lane, "pi" | "kimchi" | "senpi" | "omp")
+            {
+                1
+            } else {
+                0
+            };
             stage_cached(
                 query,
                 cache,
@@ -3394,7 +3555,7 @@ where
                 &metadata,
                 lane,
                 index,
-                0,
+                phase,
                 tag(path),
                 false,
             )?;

@@ -51,6 +51,14 @@ fn recent_queries_without_inode_admission_remain_fresh_and_disposable() {
     }
 }
 
+fn changed_copy_guard(db: &Connection, generation: i64) {
+    db.execute_batch(&format!(
+        "CREATE TRIGGER reject_retired_copy BEFORE INSERT ON sq_scope_source_pins
+         WHEN NEW.scope_generation={generation} BEGIN SELECT RAISE(ABORT,'retired copy'); END;"
+    ))
+    .unwrap();
+}
+
 #[test]
 fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics() {
     let root = TempDir::new().unwrap();
@@ -118,6 +126,13 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
     warm.seed_cache_descriptors().unwrap();
     let observer = query(root.path());
     let version = observer.data_version().unwrap();
+    let rolled_back = rusqlite::Transaction::new_unchecked(
+        &warm.db, rusqlite::TransactionBehavior::Immediate,
+    ).unwrap();
+    let second = cache.metadata(CacheIdentity::for_client(ClientId::Amp), &paths[1])
+        .unwrap().unwrap();
+    warm.register_cache_on(&rolled_back, &paths[1], &second, "amp", 0, 0, false, false).unwrap();
+    rolled_back.rollback().unwrap();
     for (index, path) in paths.iter().enumerate() {
         let metadata = cache
             .metadata(CacheIdentity::for_client(ClientId::Amp), path)
@@ -126,6 +141,15 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
         warm.register_cache(path, &metadata, "amp", index, 0, false, false)
             .unwrap();
     }
+    assert_eq!(warm.db.query_row(
+        "SELECT count(*) FROM sq_scope_source_pins WHERE scope_generation=?1",
+        [unchanged.generation], |row| row.get::<_, i64>(0),
+    ).unwrap(), 0, "unchanged descriptors must not be copied to canonical pins");
+    let transaction = rusqlite::Transaction::new_unchecked(
+        &warm.db, rusqlite::TransactionBehavior::Immediate,
+    ).unwrap();
+    warm.register_cache_on(&transaction, &paths[1], &second, "amp", 1, 0, false, false).unwrap();
+    transaction.commit().unwrap();
     assert_eq!(
         observer.data_version().unwrap(),
         version,
@@ -133,6 +157,38 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
     );
     warm.publish(&mut unchanged).unwrap();
     assert_eq!(unchanged.generation, original.generation);
+    assert_eq!(consumer_inputs(&unchanged), vec![1, 2]);
+    let mut separate = warm.begin_scope(
+        root.path(), &context, &["codex".into()], None, SelectionMode::LocalClients,
+    ).unwrap();
+    warm.publish(&mut separate).unwrap();
+    assert!(consumer_inputs(&separate).is_empty(), "inheritance belongs to one staged scope");
+    assert_eq!(consumer_inputs(&unchanged), vec![1, 2]);
+    let promoted = query(root.path());
+    let staged = promoted.begin_scope(root.path(), &context, &["amp".into()], None,
+        SelectionMode::LocalClients).unwrap();
+    promoted.seed_cache_descriptors().unwrap();
+    let first = cache.metadata(CacheIdentity::for_client(ClientId::Amp), &paths[0])
+        .unwrap().unwrap();
+    promoted.register_cache(&paths[0], &first, "amp", 0, 0, false, false).unwrap();
+    let transaction = rusqlite::Transaction::new_unchecked(
+        &promoted.db, rusqlite::TransactionBehavior::Immediate,
+    ).unwrap();
+    promoted.register_cache_on(&transaction, &paths[1], &second, "amp", 1, 1, false, false).unwrap();
+    transaction.commit().unwrap();
+    promoted.finish_seeded_cache_descriptors().unwrap();
+    assert_eq!(promoted.db.query_row(
+        "SELECT count(*) FROM sq_scope_source_pins WHERE scope_generation=?1",
+        [staged.generation], |row| row.get::<_, i64>(0),
+    ).unwrap(), 2, "promotion must preserve prior seen registrations");
+    drop(promoted);
+
+    // A reader admitted before replacement keeps the old SQLite snapshot.
+    // Fail the publication if it redundantly copies current descriptors into
+    // retired pins; staging pins for the new generation remain mandatory.
+    let pinned = query(root.path());
+    pinned.pin(&unchanged).unwrap();
+    changed_copy_guard(&publisher.db, unchanged.generation);
 
     let changed = query(root.path());
     let mut reordered = changed
@@ -145,6 +201,9 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
         )
         .unwrap();
     changed.seed_cache_descriptors().unwrap();
+    let first = cache.metadata(CacheIdentity::for_client(ClientId::Amp), &paths[0])
+        .unwrap().unwrap();
+    changed.register_cache(&paths[0], &first, "amp", 0, 0, false, false).unwrap();
     for (index, path) in paths.iter().rev().enumerate() {
         let metadata = cache
             .metadata(CacheIdentity::for_client(ClientId::Amp), path)
@@ -157,7 +216,98 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
     changed
         .set_workspace_reference("amp", 0, &Some("override".into()), &Some("Override".into()))
         .unwrap();
+    // Fail after index construction and descriptor movement, before the pointer
+    // switch; the staged generation must remain retryable without exposing it.
+    changed.db.execute_batch("CREATE TRIGGER reject_scope_switch BEFORE UPDATE OF current_generation ON sq_scopes BEGIN SELECT RAISE(ABORT,'scope switch'); END;").unwrap();
+    assert!(changed.publish(&mut reordered).is_err());
+    assert_eq!(
+        changed
+            .db
+            .query_row(
+                "SELECT current_generation FROM sq_scopes WHERE scope_key=?1",
+                [&unchanged.scope],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        unchanged.generation
+    );
+    assert_eq!(
+        changed
+            .db
+            .query_row(
+                "SELECT complete FROM sq_scope_generations WHERE id=?1",
+                [reordered.generation],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        changed
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM sq_scope_source_pins WHERE scope_generation=?1",
+                [reordered.generation],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        changed
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM sq_indexes WHERE scope_generation=?1",
+                [reordered.generation],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(consumer_inputs(&unchanged), vec![1, 2]);
+    changed
+        .db
+        .execute_batch("DROP TRIGGER reject_scope_switch")
+        .unwrap();
     changed.publish(&mut reordered).unwrap();
+    assert_eq!(
+        pinned
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM sq_scope_sources WHERE scope_generation=?1",
+                [unchanged.generation],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        2
+    );
+    pinned
+        .prepare_query(&unchanged, UsageQuery::compact())
+        .unwrap();
+    let mut pinned_inputs = Vec::new();
+    pinned
+        .visit_selected_lane("amp", UsageQuery::compact(), &mut |message, _, _| {
+            pinned_inputs.push(message.tokens.input);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pinned_inputs, vec![1, 2]);
+    pinned.unpin().unwrap();
+    assert!(pinned.pin(&unchanged).is_err());
+    publisher
+        .db
+        .execute_batch("DROP TRIGGER reject_retired_copy")
+        .unwrap();
+    let decision_owner: i64 = changed
+        .db
+        .query_row(
+            "SELECT decision_generation FROM sq_indexes WHERE scope_generation=?1",
+            [reordered.generation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(decision_owner, unchanged.generation);
+    assert_eq!(consumer_inputs(&reordered), vec![2, 1]);
     assert_ne!(reordered.generation, unchanged.generation);
     assert_eq!(changed.db.query_row(
         "SELECT COUNT(*) FROM sq_scope_sources WHERE scope_generation=?1 AND phase=1 AND tag=1 AND headless=1",
@@ -175,6 +325,11 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
         )
         .unwrap();
     partial.seed_cache_descriptors().unwrap();
+    let transaction = rusqlite::Transaction::new_unchecked(
+        &partial.db, rusqlite::TransactionBehavior::Immediate,
+    ).unwrap();
+    partial.promote_inherited_on(&transaction, reduced.generation).unwrap();
+    transaction.commit().unwrap();
     // An observed cohort cannot be mistaken for an unchanged live descriptor.
     partial.db.execute(
         "INSERT INTO sq_scope_source_pins(scope_generation,kind,lane,source_order,path,cache_source_id,cache_generation,tag,headless,phase)
@@ -224,6 +379,30 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
     );
     partial.publish(&mut reduced).unwrap();
     assert_ne!(reduced.generation, reordered.generation);
+    // A lazy base is not a pin. Replacement and GC must invalidate it, even
+    // when a source writer tries to promote through its own transaction.
+    let stale = query(root.path());
+    let mut stale_snapshot = stale.begin_scope(root.path(), &context, &["amp".into()], None,
+        SelectionMode::LocalClients).unwrap();
+    stale.seed_cache_descriptors().unwrap();
+    stale.register_cache(&paths[1], &metadata, "amp", 0, 0, false, false).unwrap();
+    let replacement = query(root.path());
+    let mut next = replacement.begin_scope(root.path(), &context, &["amp".into()], None,
+        SelectionMode::LocalClients).unwrap();
+    replacement.seed_cache_descriptors().unwrap();
+    replacement.register_cache(&paths[0], &first, "amp", 0, 0, false, false).unwrap();
+    replacement.publish(&mut next).unwrap();
+    assert_eq!(replacement.db.query_row(
+        "SELECT count(*) FROM sq_scope_generations WHERE id=?1",
+        [reduced.generation], |row| row.get::<_, i64>(0),
+    ).unwrap(), 0);
+    let transaction = rusqlite::Transaction::new_unchecked(
+        &stale.db, rusqlite::TransactionBehavior::Immediate,
+    ).unwrap();
+    assert!(stale.register_cache_on(&transaction, &paths[1], &metadata, "amp", 0, 1, false, false).is_err());
+    transaction.rollback().unwrap();
+    assert!(stale.publish(&mut stale_snapshot).is_err());
+    assert_eq!(consumer_inputs(&next), vec![1]);
 
     let abandoned = query(root.path());
     let abandoned_snapshot = abandoned
@@ -383,6 +562,243 @@ fn recent_completeness_witness_rechecks_external_and_own_missing_history() {
                 .contains("incomplete"));
             reader.unpin().unwrap();
             assert_eq!(reader.completeness_checks.get(), 3);
+        }
+    }
+}
+
+#[test]
+fn report_completeness_counts_only_each_shared_stream_prefix() {
+    for initial_count in [0, 1] {
+        let prefix = if initial_count == 0 { vec![] } else { vec![1] };
+        let total = if initial_count == 0 {
+            vec![2]
+        } else {
+            vec![1, 2]
+        };
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let context = ResolvedLocalSourceContext::capture(
+            Some(home.clone()),
+            false,
+            crate::scanner::ScannerSettings::default(),
+        )
+        .unwrap();
+        let path = home.join("codex.jsonl");
+        std::fs::write(&path, b"source\n").unwrap();
+        let cache = SourceMessageCache::open_from_root(Some(root.path()));
+        let identity = CacheIdentity::for_client(ClientId::Codex);
+        let first_publisher = query(root.path());
+        let mut first = first_publisher
+            .begin_scope(
+                root.path(),
+                &context,
+                &["codex".into()],
+                None,
+                SelectionMode::Report,
+            )
+            .unwrap();
+        let initial = cache
+            .write_source(
+                identity,
+                &path,
+                SourceFingerprint::from_path(&path).unwrap(),
+                None,
+                None,
+                None,
+                &mut |_| {},
+                &mut |db, metadata| {
+                    first_publisher
+                        .register_cache_on(db, &path, metadata, "codex", 0, 0, false, false)
+                },
+                |writer| {
+                    if initial_count == 0 {
+                        return Ok(());
+                    }
+                    writer.push(
+                        &message("codex", "session", 100, Some("first"), 1),
+                        false,
+                        false,
+                    )
+                },
+            )
+            .unwrap();
+        first_publisher.publish(&mut first).unwrap();
+        std::fs::write(&path, b"source\nappend\n").unwrap();
+        let second_publisher = query(root.path());
+        let mut second = second_publisher
+            .begin_scope(
+                root.path(),
+                &context,
+                &["codex".into(), "amp".into()],
+                None,
+                SelectionMode::Report,
+            )
+            .unwrap();
+        let appended = cache
+            .write_source(
+                identity,
+                &path,
+                SourceFingerprint::from_path(&path).unwrap(),
+                None,
+                Some(&initial),
+                None,
+                &mut |_| {},
+                &mut |db, metadata| {
+                    second_publisher
+                        .register_cache_on(db, &path, metadata, "codex", 0, 0, false, false)
+                },
+                |writer| {
+                    writer.push(
+                        &message("codex", "session", 200, Some("second"), 2),
+                        false,
+                        false,
+                    )
+                },
+            )
+            .unwrap();
+        second_publisher.publish(&mut second).unwrap();
+        let physical: i64 = second_publisher
+        .db
+        .query_row(
+            "SELECT row_generation FROM mc_generation_storage WHERE source_id=?1 AND generation=?2",
+            params![appended.source_id, appended.generation],
+            |row| row.get(0),
+        )
+        .unwrap();
+        assert_eq!(physical, initial.generation);
+        assert_eq!(report_inputs(&first), prefix);
+        assert_eq!(report_inputs(&second), total);
+        second_publisher
+            .db
+            .execute(
+                "DELETE FROM mc_rows WHERE source_id=?1 AND generation=?2 AND ordinal=?3",
+                params![initial.source_id, physical, initial_count],
+            )
+            .unwrap();
+        assert_eq!(report_inputs(&first), prefix);
+        let mut emitted = 0;
+        assert!(crate::visit_local_usage_snapshot(
+            &second,
+            UsageQuery::compact(),
+            &|_| true,
+            &mut |_| emitted += 1,
+        )
+        .is_err());
+        assert_eq!(emitted, 0);
+        if initial_count == 0 {
+            continue;
+        }
+        second_publisher
+            .db
+            .execute(
+                "DELETE FROM mc_rows WHERE source_id=?1 AND generation=?2 AND ordinal=0",
+                params![initial.source_id, physical],
+            )
+            .unwrap();
+        assert!(crate::visit_local_usage_snapshot(
+            &first,
+            UsageQuery::compact(),
+            &|_| true,
+            &mut |_| emitted += 1,
+        )
+        .is_err());
+        assert_eq!(emitted, 0);
+    }
+}
+
+#[test]
+fn report_completeness_rejects_deleted_losers_on_both_lane_sides() {
+    for own_connection in [false, true] {
+        for client in [ClientId::Claude, ClientId::Amp] {
+            let root = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let context = ResolvedLocalSourceContext::capture(
+                Some(home.clone()),
+                false,
+                crate::scanner::ScannerSettings::default(),
+            )
+            .unwrap();
+            let publisher = query(root.path());
+            let clients = vec![client.as_str().to_string()];
+            let mut snapshot = publisher
+                .begin_scope(root.path(), &context, &clients, None, SelectionMode::Report)
+                .unwrap();
+            let cache = SourceMessageCache::open_from_root(Some(root.path()));
+            for index in 0..2 {
+                let source = home.join(format!("source-{index}"));
+                std::fs::write(&source, b"fixture").unwrap();
+                cache
+                    .write_source(
+                        CacheIdentity::for_client(client),
+                        &source,
+                        SourceFingerprint::from_path_samples_only(&source).unwrap(),
+                        None,
+                        None,
+                        None,
+                        &mut |_| {},
+                        &mut |db, metadata| {
+                            publisher.register_cache_on(
+                                db,
+                                &source,
+                                metadata,
+                                client.as_str(),
+                                index,
+                                0,
+                                false,
+                                false,
+                            )
+                        },
+                        |writer| {
+                            writer.push(
+                                &message(
+                                    client.as_str(),
+                                    "session",
+                                    100,
+                                    Some("duplicate"),
+                                    index as i64 + 1,
+                                ),
+                                false,
+                                false,
+                            )
+                        },
+                    )
+                    .unwrap();
+            }
+            publisher.publish(&mut snapshot).unwrap();
+            let reader = query(root.path());
+            reader.pin(&snapshot).unwrap();
+            reader
+                .prepare_query(&snapshot, UsageQuery::compact())
+                .unwrap();
+            reader.unpin().unwrap();
+            let db = if own_connection {
+                &reader.db
+            } else {
+                &publisher.db
+            };
+            assert_eq!(db.execute(
+                "DELETE FROM mc_rows WHERE (source_id,generation,ordinal) IN
+                 (SELECT st.source_id,st.row_generation,0 FROM sq_scope_sources s
+                  JOIN mc_logical_storage st ON st.source_id=s.cache_source_id AND st.generation=s.cache_generation
+                  WHERE s.scope_generation=?1 AND s.source_order=1)",
+                [snapshot.generation],
+            ).unwrap(), 1);
+            reader.pin(&snapshot).unwrap();
+            assert!(reader
+                .prepare_query(&snapshot, UsageQuery::compact())
+                .is_err());
+            reader.unpin().unwrap();
+            let mut emitted = 0;
+            assert!(crate::visit_local_usage_snapshot(
+                &snapshot,
+                UsageQuery::compact(),
+                &|_| true,
+                &mut |_| emitted += 1,
+            )
+            .is_err());
+            assert_eq!(emitted, 0);
         }
     }
 }
@@ -1173,6 +1589,45 @@ fn consumer_providers(snapshot: &UsageSnapshot) -> Vec<String> {
     })
     .unwrap();
     providers
+}
+
+#[test]
+fn lazy_opencode_registration_rolls_back_promotion_before_retry() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let context = ResolvedLocalSourceContext::capture(
+        Some(home.clone()), false, crate::scanner::ScannerSettings::default(),
+    ).unwrap();
+    let clients = vec!["amp".into(), "opencode".into()];
+    let original = publish_local(&query(root.path()), root.path(), &context, &clients,
+        Some((100, 7)), None);
+    let source = home.join("opencode.db");
+    local_fixture(&source, &[("opencode", 11)]);
+    let _other = publish_local(&query(root.path()), root.path(), &context,
+        &["opencode".into()], None, Some((&source, 0)));
+    std::fs::remove_file(&source).unwrap();
+    let candidate = query(root.path());
+    let mut next = candidate.begin_scope(root.path(), &context, &clients, None,
+        SelectionMode::LocalClients).unwrap();
+    candidate.seed_cache_descriptors().unwrap();
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    let amp_path = root.path().join(format!("amp-{}.jsonl", original.generation));
+    let metadata = cache.metadata(CacheIdentity::for_client(ClientId::Amp), &amp_path)
+        .unwrap().unwrap();
+    candidate.register_cache(&amp_path, &metadata, "amp", 0, 0, false, false).unwrap();
+    let db = Connection::open(root.path().join("source-message-cache.sqlite3")).unwrap();
+    let key = db.query_row("SELECT generation FROM oc_sources", [], |row| row.get(0)).unwrap();
+    db.execute_batch("CREATE TEMP TRIGGER reject_opencode BEFORE INSERT ON main.sq_scope_source_pins
+        WHEN NEW.kind='opencode-sqlite' BEGIN SELECT RAISE(ABORT,'injected OpenCode registration failure'); END;").unwrap();
+    assert!(candidate.register_opencode(&db, &source, true, 0, key).is_err());
+    assert_eq!(db.query_row("SELECT count(*) FROM sq_scope_source_pins WHERE scope_generation=?1",
+        [next.generation], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(consumer_inputs(&original), vec![7]);
+    db.execute_batch("DROP TRIGGER reject_opencode").unwrap();
+    candidate.register_opencode(&db, &source, true, 0, key).unwrap();
+    candidate.publish(&mut next).unwrap();
+    assert_eq!(consumer_totals(&next).0, 18);
 }
 
 #[test]

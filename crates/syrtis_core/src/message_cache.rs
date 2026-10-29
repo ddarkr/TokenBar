@@ -1607,11 +1607,10 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 
 /// Whether a fingerprint carries a whole-file `content_hash`.
 ///
-/// Validation uses size + mtime + samples ([`primary_fingerprint_matches`] and
-/// [`related_fingerprint_metadata_matches`]) for every source. Only Codex reads
-/// `content_hash` for incremental resume;
-/// generic parsers and SQLite sources store a zero sentinel so changed or cold
-/// files do not pay for a second whole-file hash that cannot affect parsing.
+/// Most validation uses size + mtime + samples ([`primary_fingerprint_matches`]
+/// and [`related_fingerprint_metadata_matches`]). Codex and Pi-family append
+/// admission use the whole-file hash, as does reuse of an empty Pi-family
+/// result; generic parsers and SQLite sources store a zero sentinel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContentHashMode {
     Full,

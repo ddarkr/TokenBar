@@ -190,6 +190,14 @@ struct OwnedWriteRule {
     parent_url: String,
     pattern: String,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchPolicyScope {
+    #[serde(rename = "pathURL")]
+    path_url: String,
+    is_directory: bool,
+    policy: Option<&'static str>,
+}
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WatchManifest {
@@ -197,6 +205,7 @@ struct WatchManifest {
     #[serde(rename = "ignoredFileURLs")]
     ignored_file_urls: Vec<String>,
     ignored_basename_rules: Vec<OwnedWriteRule>,
+    policy_scopes: Vec<WatchPolicyScope>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -479,10 +488,11 @@ pub(crate) fn synchronize(json: &str) -> Result<crate::EncodedLocalPayload, Stri
             let (manifest, snapshot) = if let Some(incremental) = incremental {
                 incremental
             } else {
-                let manifest =
-                    syrtis_core::capture_local_source_watch_manifest(&scope_context, &options)?;
-                let snapshot =
-                    syrtis_core::synchronize_local_usage(&scope_context, options, selection)?;
+                let (manifest, snapshot) = syrtis_core::synchronize_local_usage_with_manifest(
+                    &scope_context,
+                    options,
+                    selection,
+                )?;
                 (Arc::new(manifest), snapshot)
             };
             #[cfg(test)]
@@ -618,6 +628,13 @@ fn encode_sync(
                 source_root_url: file_url(&root.source_root)?,
                 watch_root_url: file_url(&root.watch_root)?,
                 is_directory: root.is_directory,
+            });
+        }
+        for policy in scope.source.manifest.policy_scopes() {
+            watch_manifest.policy_scopes.push(WatchPolicyScope {
+                path_url: file_url(&policy.path)?,
+                is_directory: policy.is_directory,
+                policy: policy.jsonl_only.then_some("jsonlOnly"),
             });
         }
         for path in scope.source.manifest.ignored_paths() {
