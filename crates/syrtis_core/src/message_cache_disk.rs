@@ -537,14 +537,29 @@ fn read_version(
         .ok_or_else(|| "source message cache parser owner is unknown".to_string())?;
     let pi_resume = if matches!(namespace.as_str(), "pi" | "kimchi" | "senpi" | "omp")
         && parser_version == current.parser_version {
-        let present: bool = connection.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mc_versions') WHERE name='pi_resume')"
-        ).map_err(sql_error)?.query_row([], |row| row.get(0)).map_err(sql_error)?;
-        if present {
-            connection.prepare_cached("SELECT pi_resume FROM mc_versions WHERE source_id=?1 AND generation=?2")
-                .map_err(sql_error)?.query_row(params![id,generation], |row| row.get::<_,Option<Vec<u8>>>(0))
-                .map_err(sql_error)?.as_deref().map(decode_pi_resume).transpose()?
-        } else { None }
+        // SQLite invalidates/reprepares cached statements on schema changes.
+        // Only legacy schemas need a column probe, after the direct query fails.
+        let result = connection.prepare_cached(
+            "SELECT pi_resume FROM mc_versions WHERE source_id=?1 AND generation=?2"
+        ).and_then(|mut statement| statement.query_row(params![id,generation], |row| row.get::<_,Option<Vec<u8>>>(0)));
+        match result {
+            Ok(bytes) => bytes.as_deref().map(decode_pi_resume).transpose()?,
+            Err(error) => {
+                let missing_column = match &error {
+                    rusqlite::Error::SqliteFailure(_, Some(message))
+                    | rusqlite::Error::SqlInputError { msg: message, .. } =>
+                        message == "no such column: pi_resume",
+                    _ => false,
+                };
+                if !missing_column || connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mc_versions') WHERE name='pi_resume')",
+                    [], |row| row.get::<_,bool>(0),
+                ).map_err(sql_error)? {
+                    return Err(sql_error(error));
+                }
+                None
+            }
+        }
     } else { None };
     if retained_history_key_filter(&namespace).is_some() && parser_version > current.parser_version
     {
@@ -675,11 +690,9 @@ impl SourceMessageCache {
             .as_ref()
             .expect("initialized cache connection");
         let version: i64 = connection
-            .query_row(
-                "SELECT value FROM mc_meta WHERE key='schema_version'",
-                [],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value FROM mc_meta WHERE key='schema_version'")
+            .map_err(sql_error)?
+            .query_row([], |row| row.get(0))
             .map_err(sql_error)?;
         if version != SCHEMA_VERSION {
             return Err("source message cache schema is unsupported".to_string());
@@ -970,6 +983,19 @@ impl SourceMessageCache {
                 }
                 validate_stored_generation(&transaction,history)?;
             }
+            // These parsers still run on every empty observation: their sampled
+            // fingerprints alone are not evidence that the source is empty.
+            let reuse_empty = matches!(identity.namespace, "antigravity" | "antigravity-cli" | "grok")
+                && append_from.is_none() && codex_incremental.is_none() && legacy.is_none()
+                && old.as_ref().is_some_and(|old| old.format_version == CACHE_FORMAT_VERSION
+                    && old.parser_version == identity.parser_version && old.metadata.cacheable
+                    && old.metadata.fingerprint == fingerprint && old.metadata.message_count == 0
+                    && old.metadata.retained_count == 0 && old.metadata.fallback_count == 0
+                    && old.metadata.codex_incremental.is_none() && old.metadata.pi_incremental.is_none()
+                    && old.codex_turn_count == 0);
+            if reuse_empty {
+                transaction.execute_batch("SAVEPOINT empty_publication").map_err(sql_error)?;
+            }
             let (id,generation) = allocate_generation(&transaction,identity,path,identity.parser_version,&fingerprint,old.as_ref())?;
             let mut writer = SourceRowWriter {
                 connection: &transaction,source_id: id,generation,next_ordinal: 0,
@@ -1082,6 +1108,20 @@ impl SourceMessageCache {
                 visit_codex_ids(&transaction,&query_generation,&mut |_: &str| Ok(()))?;
             } else {
                 validate_stored_generation(&transaction,&query_generation)?;
+            }
+            if reuse_empty && metadata.cacheable && metadata.message_count == 0
+                && metadata.retained_count == 0 && metadata.fallback_count == 0
+                && metadata.codex_incremental.is_none() && metadata.pi_incremental.is_none()
+                && query_generation.codex_turn_count == 0 {
+                transaction.execute_batch("ROLLBACK TO empty_publication; RELEASE empty_publication").map_err(sql_error)?;
+                let metadata = old.as_ref().expect("empty reuse requires previous generation").metadata.clone();
+                transaction.execute("UPDATE mc_sources SET active=1 WHERE id=?1", [metadata.source_id]).map_err(sql_error)?;
+                publish(&transaction, &metadata)?;
+                transaction.commit().map_err(sql_error)?;
+                return Ok(metadata);
+            }
+            if reuse_empty {
+                transaction.execute_batch("RELEASE empty_publication").map_err(sql_error)?;
             }
             if writer.cacheable {
                 if let Some(legacy) = legacy.as_ref() {delete_source(&transaction,legacy)?;}
@@ -2232,8 +2272,9 @@ fn migrate_namespace(
     let directory = root.join(CACHE_SHARD_DIRNAME).join(identity.namespace);
     let signature = legacy_directory_signature(&directory)?;
     let previous: Option<Vec<u8>> = connection
+        .prepare_cached("SELECT signature FROM mc_namespaces WHERE namespace=?1")
+        .map_err(sql_error)?
         .query_row(
-            "SELECT signature FROM mc_namespaces WHERE namespace=?1",
             [identity.namespace],
             |row| row.get(0),
         )

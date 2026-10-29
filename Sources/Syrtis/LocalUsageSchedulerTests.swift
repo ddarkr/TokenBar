@@ -430,6 +430,77 @@ extension LocalUsageScheduler {
                 exactScheduler.stop()
             }
         }
+        // A capture may finish after a newer topology hint, failure, or root replacement.
+        for mode in 0..<5 {
+            let topologyClock = Clock()
+            let topologySource = SchedulerFixtureSource()
+            await topologySource.useDistinctGraphs()
+            let topologyScheduler = LocalUsageScheduler(
+                source: topologySource, observesSources: false, automaticallySchedules: false,
+                monotonicNow: { topologyClock.monotonic }, wallNow: { topologyClock.wall })
+            let topologyOwner = topologyScheduler.openSession()
+            let topologyGraph = Query(kind: "graph")
+            var topologyGenerations: [String] = []
+            await topologySource.appendRecentEvent(at: Int64(topologyClock.wall.timeIntervalSince1970 * 1000))
+            topologyScheduler.update(topologyOwner, queries: [topologyGraph], active: true) { _, result in
+                if case .success(.graph(let value)) = result { topologyGenerations.append(value.meta.generatedAt) }
+            }
+            await topologyScheduler.runDueWork()
+            topologyScheduler.sourcesChanged(requiresTopology: true)
+            topologyClock.advance(0.11)
+            await topologySource.pauseNextSync()
+            if mode == 2 { await topologySource.failNextSync() }
+            let oldCapture = Task { await topologyScheduler.runDueWork() }
+            await topologySource.waitForPausedSync()
+            await topologySource.appendRecentEvent(at: Int64(topologyClock.wall.timeIntervalSince1970 * 1000))
+            if mode == 1 || mode == 2 { topologyScheduler.sourcesChanged(requiresTopology: true) }
+            if mode == 4 { topologyScheduler.sourcesChanged(requiresTopology: false, changedFileURLs: ["file:///known"]) }
+            if mode == 3 { topologyScheduler.rootsChanged() }
+            await topologySource.resumeSync()
+            await oldCapture.value
+            if mode == 0 { topologyScheduler.sourcesChanged(requiresTopology: false, changedFileURLs: ["file:///known"]) }
+            topologyClock.advance(mode == 2 ? 10.11 : 0.11)
+            await topologyScheduler.runDueWork()
+            let topologyRequests = (await topologySource.history()).0
+            expect(topologyRequests.last?.verifyTopology == (1...3).contains(mode)
+                   && topologyRequests.last?.force == false,
+                   "new topology hints survive capture; ordinary hints do not request rediscovery")
+            expect(topologyGenerations.last == "fixture-generation-3",
+                   "the subsequent capture publishes the newly observed source generation")
+            if mode == 0 || mode == 4 {
+                expect(topologyRequests.last?.changedFileURLs == ["file:///known"],
+                       "ordinary hints received during or after capture retain named verification")
+            }
+            topologyScheduler.stop()
+        }
+
+        // A query consistently slower than its cadence cannot publish as current.
+        let slowClock = Clock()
+        let slowSource = SchedulerFixtureSource()
+        let slowScheduler = LocalUsageScheduler(
+            source: slowSource, observesSources: false, automaticallySchedules: false,
+            monotonicNow: { slowClock.monotonic }, wallNow: { slowClock.wall })
+        let slowOwner = slowScheduler.openSession()
+        var slowRates: [Double] = []
+        await slowSource.appendRecentEvent(at: Int64(slowClock.wall.timeIntervalSince1970 * 1000))
+        slowScheduler.update(slowOwner, queries: [Query(kind: "rate")], active: true) { _, result in
+            if case .success(.rate(let value)) = result { slowRates.append(value) }
+        }
+        await slowScheduler.runDueWork()
+        for _ in 0..<2 {
+            slowClock.advance(5)
+            await slowSource.pauseNextQuery(kind: "rate")
+            let slowTurn = Task { await slowScheduler.runClockWork() }
+            await slowSource.waitForPausedQuery()
+            slowClock.advance(61)
+            await slowSource.resumeQuery()
+            await slowTurn.value
+            expect(slowRates == [120], "slow obsolete recent successes cannot be presented as current")
+        }
+        await slowScheduler.runClockWork()
+        expect(slowRates == [120, 0], "a current fast recent query still publishes expiry")
+        slowScheduler.stop()
+
         // A lease is an ownership handle, not the per-query source identity.
         // Scope expansion rotates it without changing existing source generations.
         for sourceChanges in [false, true] {

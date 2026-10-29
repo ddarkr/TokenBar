@@ -63,6 +63,7 @@ fn discovery_io<T>(result: std::io::Result<T>) -> Option<T> {
 pub(crate) struct WatchDiscovery {
     pub roots: BTreeMap<PathBuf, bool>,
     pub topology_files: HashSet<PathBuf>,
+    pub task_policies: BTreeMap<PathBuf, bool>,
 }
 
 fn record_watch_root(path: &Path, directory: bool) {
@@ -80,12 +81,22 @@ fn record_watch_root(path: &Path, directory: bool) {
 fn discovery_read_dir(path: impl AsRef<Path>) -> Option<std::fs::ReadDir> {
     let path = path.as_ref();
     record_watch_root(path, true);
+    WATCH_DISCOVERY.with(|slot| {
+        if let Some(capture) = slot.borrow_mut().as_mut() {
+            capture.task_policies.insert(path.to_path_buf(), false);
+        }
+    });
     discovery_io(std::fs::read_dir(path))
 }
 
 fn discovery_read_topology(path: impl AsRef<Path>) -> Option<String> {
     let path = path.as_ref();
     record_watch_root(path, false);
+    WATCH_DISCOVERY.with(|slot| {
+        if let Some(capture) = slot.borrow_mut().as_mut() {
+            capture.task_policies.insert(path.to_path_buf(), false);
+        }
+    });
     WATCH_DISCOVERY.with(|slot| {
         if let Some(capture) = slot.borrow_mut().as_mut() {
             capture.topology_files.insert(path.to_path_buf());
@@ -653,6 +664,16 @@ fn is_openclaw_compaction_checkpoint(file_name: &str) -> bool {
 /// past a handful the extra workers park and contend instead of finding files.
 const SCAN_WORKER_CEILING: usize = 4;
 
+static SCAN_POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |cores| cores.get().min(SCAN_WORKER_CEILING));
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|i| format!("tokscale-scan-{i}"))
+        .build()
+        .ok()
+});
+
 /// Walk every scan task in parallel on a pool capped at `SCAN_WORKER_CEILING`.
 /// A pool that fails to build falls back to the global pool: correct, just
 /// without the cap.
@@ -670,15 +691,9 @@ fn run_scan_tasks<P: Send>(
             })
             .collect()
     };
-    let workers = std::thread::available_parallelism()
-        .map_or(2, |cores| cores.get().min(SCAN_WORKER_CEILING));
-    match rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .thread_name(|i| format!("tokscale-scan-{i}"))
-        .build()
-    {
-        Ok(pool) => pool.install(|| scan(tasks)),
-        Err(_) => scan(tasks),
+    match SCAN_POOL.as_ref() {
+        Some(pool) => pool.install(|| scan(tasks)),
+        None => scan(tasks),
     }
 }
 
@@ -1909,8 +1924,18 @@ fn scan_all_clients_resolved_inner(
     }
 
     retain_unexcluded_scan_tasks(&mut tasks, scanner_settings);
-    for (_, path, _) in &tasks {
+    for (client, path, pattern) in &tasks {
         record_watch_root(path, true);
+        WATCH_DISCOVERY.with(|slot| {
+            if let Some(capture) = slot.borrow_mut().as_mut() {
+                let restricted = *client == ClientId::Omp && *pattern == "*.jsonl";
+                capture
+                    .task_policies
+                    .entry(path.clone())
+                    .and_modify(|existing| *existing &= restricted)
+                    .or_insert(restricted);
+            }
+        });
     }
     result.durable_roots = tasks
         .iter()
@@ -1918,9 +1943,44 @@ fn scan_all_clients_resolved_inner(
         .collect();
     let scan_results = run_scan_tasks(tasks, |path| path.as_path());
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut resolved_policy_roots: Option<Vec<(PathBuf, PathBuf)>> = None;
     for (client_id, files) in scan_results {
         for file in files {
             let key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+            if client_id == ClientId::Omp
+                && !key.as_os_str().as_encoded_bytes().ends_with(b".jsonl")
+            {
+                // Both the alias and its physical target may be covered by
+                // different task roots; neither can filter target changes.
+                WATCH_DISCOVERY.with(|slot| {
+                    if let Some(capture) = slot.borrow_mut().as_mut() {
+                        let resolved_roots = resolved_policy_roots.get_or_insert_with(|| {
+                            capture
+                                .task_policies
+                                .iter()
+                                .filter(|(_, restricted)| **restricted)
+                                .filter_map(|(root, _)| {
+                                    std::fs::canonicalize(root)
+                                        .ok()
+                                        .map(|resolved| (root.clone(), resolved))
+                                })
+                                .collect()
+                        });
+                        for (root, restricted) in &mut capture.task_policies {
+                            if file.starts_with(root) || key.starts_with(root) {
+                                *restricted = false;
+                            }
+                        }
+                        for (root, resolved) in resolved_roots.iter() {
+                            if key.starts_with(resolved) {
+                                if let Some(restricted) = capture.task_policies.get_mut(root) {
+                                    *restricted = false;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             if seen.insert(key) {
                 result.get_mut(client_id).push(file);
             }

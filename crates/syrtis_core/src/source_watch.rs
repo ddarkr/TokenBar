@@ -20,6 +20,13 @@ pub struct LocalSourceWatchRoot {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+pub struct LocalSourceWatchPolicyScope {
+    pub path: PathBuf,
+    pub is_directory: bool,
+    pub jsonl_only: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct LocalSourceOwnedWriteRule {
     pub parent: PathBuf,
     pub pattern: String,
@@ -32,7 +39,9 @@ pub struct LocalSourceWatchManifest {
     roots: Vec<LocalSourceWatchRoot>,
     ignored: Vec<PathBuf>,
     ignored_rules: Vec<LocalSourceOwnedWriteRule>,
-    known: Mutex<KnownStore>,
+    policy_scopes: Vec<LocalSourceWatchPolicyScope>,
+    known: Arc<Mutex<KnownStore>>,
+    overlay: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 /// Targeted-change plan. `Unchanged` reuses the old manifest, `Changed`
@@ -54,6 +63,9 @@ const MAX_CHANGED_PATHS: usize = 256;
 impl LocalSourceWatchManifest {
     pub fn watch_roots(&self) -> &[LocalSourceWatchRoot] {
         &self.roots
+    }
+    pub fn policy_scopes(&self) -> &[LocalSourceWatchPolicyScope] {
+        &self.policy_scopes
     }
     pub fn ignored_paths(&self) -> &[PathBuf] {
         &self.ignored
@@ -92,13 +104,18 @@ impl LocalSourceWatchManifest {
             let state = row
                 .get_ref(2)
                 .map_err(|_| "source manifest fingerprint read failed")?;
-            let state: Option<ObservedFile> = bincode::deserialize(
-                state
-                    .as_blob()
-                    .map_err(|_| "source manifest fingerprint invalid")?,
-            )
-            .map_err(|_| "source manifest fingerprint invalid")?;
-            changed |= observe(&path.into_path_buf(), ProbeKind::from_tag(kind)?)? != state;
+            let path = path.into_path_buf();
+            let state = self.overlay.get(&path).map_or_else(
+                || {
+                    state
+                        .as_blob()
+                        .map_err(|_| "source manifest fingerprint invalid")
+                },
+                |value| Ok(value.as_slice()),
+            )?;
+            let state: Option<ObservedFile> =
+                bincode::deserialize(state).map_err(|_| "source manifest fingerprint invalid")?;
+            changed |= observe(&path, ProbeKind::from_tag(kind)?)? != state;
         }
         drop(rows);
         drop(statement);
@@ -147,13 +164,17 @@ impl LocalSourceWatchManifest {
             let state = row
                 .get_ref(2)
                 .map_err(|_| "source manifest fingerprint read failed")?;
-            let state: Option<ObservedFile> = bincode::deserialize(
-                state
-                    .as_blob()
-                    .map_err(|_| "source manifest fingerprint invalid")?,
-            )
-            .map_err(|_| "source manifest fingerprint invalid")?;
             let path = path.into_path_buf();
+            let state = self.overlay.get(&path).map_or_else(
+                || {
+                    state
+                        .as_blob()
+                        .map_err(|_| "source manifest fingerprint invalid")
+                },
+                |value| Ok(value.as_slice()),
+            )?;
+            let state: Option<ObservedFile> =
+                bincode::deserialize(state).map_err(|_| "source manifest fingerprint invalid")?;
             let current = observe(&path, kind)?;
             if current == state {
                 continue;
@@ -187,12 +208,7 @@ impl LocalSourceWatchManifest {
         if fresh.is_empty() {
             return Ok(LocalSourceVerification::Unchanged);
         }
-        let manifest = Arc::new(LocalSourceWatchManifest {
-            roots: self.roots.clone(),
-            ignored: self.ignored.clone(),
-            ignored_rules: self.ignored_rules.clone(),
-            known: Mutex::new(store.fork(&fresh)?),
-        });
+        let manifest = self.fork_manifest(&store, &fresh)?;
         Ok(LocalSourceVerification::Changed {
             paths: fresh.into_keys().collect(),
             manifest,
@@ -252,6 +268,8 @@ impl LocalSourceWatchManifest {
                     .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
                     .optional()
                     .map_err(|_| "source manifest metadata read failed")?;
+                let row = row
+                    .map(|(kind, state)| (kind, self.overlay.get(path).cloned().unwrap_or(state)));
                 row.map(|(kind, state)| {
                     Ok((
                         ProbeKind::from_tag(kind)?,
@@ -314,16 +332,39 @@ impl LocalSourceWatchManifest {
                 return Ok(LocalSourceVerification::Rediscover);
             }
         }
-        let manifest = Arc::new(LocalSourceWatchManifest {
-            roots: self.roots.clone(),
-            ignored: self.ignored.clone(),
-            ignored_rules: self.ignored_rules.clone(),
-            known: Mutex::new(store.fork(&fresh)?),
-        });
+        let manifest = self.fork_manifest(&store, &fresh)?;
         Ok(LocalSourceVerification::Changed {
             paths: fresh.into_keys().collect(),
             manifest,
         })
+    }
+
+    fn fork_manifest(
+        &self,
+        store: &KnownStore,
+        fresh: &BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<Arc<Self>, String> {
+        let mut overlay = self.overlay.clone();
+        overlay.extend(
+            fresh
+                .iter()
+                .map(|(path, state)| (path.clone(), state.clone())),
+        );
+        let known = if overlay.len() > MAX_CHANGED_PATHS {
+            let compacted = store.fork(&overlay)?;
+            overlay.clear();
+            Arc::new(Mutex::new(compacted))
+        } else {
+            Arc::clone(&self.known)
+        };
+        Ok(Arc::new(Self {
+            roots: self.roots.clone(),
+            ignored: self.ignored.clone(),
+            ignored_rules: self.ignored_rules.clone(),
+            policy_scopes: self.policy_scopes.clone(),
+            known,
+            overlay,
+        }))
     }
 
     /// Includes spare native capacities, SQLite-owned cache/schema/statement
@@ -351,6 +392,11 @@ impl LocalSourceWatchManifest {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<LocalSourceOwnedWriteRule>()),
             )
+            .saturating_add(
+                self.policy_scopes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<LocalSourceWatchPolicyScope>()),
+            )
             .saturating_add(256 * 1024);
         for root in &self.roots {
             bytes = bytes
@@ -365,6 +411,15 @@ impl LocalSourceWatchManifest {
                 .saturating_add(path_bytes(&rule.parent))
                 .saturating_add(rule.pattern.capacity())
                 .saturating_add(32);
+        }
+        for scope in &self.policy_scopes {
+            bytes = bytes.saturating_add(path_bytes(&scope.path));
+        }
+        for (path, state) in &self.overlay {
+            bytes = bytes
+                .saturating_add(path_bytes(path))
+                .saturating_add(state.capacity())
+                .saturating_add(96);
         }
         if let Ok(store) = self.known.lock() {
             bytes = bytes.saturating_add(path_bytes(&store.path));
@@ -668,6 +723,13 @@ pub fn capture_local_source_watch_manifest(
     context: &ResolvedLocalSourceContext,
     options: &LocalParseOptions,
 ) -> Result<LocalSourceWatchManifest, String> {
+    prepare_local_source_watch_manifest(context, options).map(|(manifest, _)| manifest)
+}
+
+pub(crate) fn prepare_local_source_watch_manifest(
+    context: &ResolvedLocalSourceContext,
+    options: &LocalParseOptions,
+) -> Result<(LocalSourceWatchManifest, scanner::ScanResult), String> {
     // Same default producing-client scope as local source synchronization;
     // filters and recent cutoffs do not shrink ownership/recovery coverage.
     let clients = options.clients.clone().unwrap_or_else(|| {
@@ -678,7 +740,7 @@ pub fn capture_local_source_watch_manifest(
         clients.push("synthetic".to_owned());
         clients
     });
-    let (mut scan, discovery) = scanner::scan_with_watch_discovery(context, &clients)?;
+    let (scan, discovery) = scanner::scan_with_watch_discovery(context, &clients)?;
     let ignored = owned_outputs(context);
     let ignored_rules = owned_write_rules(context);
     let mut paths = discovery.roots;
@@ -694,6 +756,14 @@ pub fn capture_local_source_watch_manifest(
             true,
         );
     }
+    let mut policy_scopes: Vec<LocalSourceWatchPolicyScope> = paths
+        .iter()
+        .map(|(path, directory)| LocalSourceWatchPolicyScope {
+            path: path.clone(),
+            is_directory: *directory,
+            jsonl_only: *directory && discovery.task_policies.get(path) == Some(&true),
+        })
+        .collect();
     let include_retained = clients.is_empty()
         || clients
             .iter()
@@ -704,6 +774,7 @@ pub fn capture_local_source_watch_manifest(
         .execute_batch("BEGIN")
         .map_err(|_| "source manifest staging failed")?;
     let mut roots = BTreeMap::new();
+    let mut policy_aliases = Vec::new();
     for (path, directory) in paths {
         if ignored.contains(&path) || !context.admits_scan_root(&path) {
             continue;
@@ -720,9 +791,28 @@ pub fn capture_local_source_watch_manifest(
         if kind == ProbeKind::Database {
             let wal = suffix(&path, "-wal");
             store.insert(&wal, ProbeKind::Wal, false)?;
-            add_watch_target(context, &ignored, &mut roots, &wal, false)?;
+            let alias = add_watch_target(context, &ignored, &mut roots, &wal, false)?;
+            for path in std::iter::once(wal).chain(alias) {
+                policy_scopes.push(LocalSourceWatchPolicyScope {
+                    path,
+                    is_directory: false,
+                    jsonl_only: false,
+                });
+            }
         }
-        add_watch_target(context, &ignored, &mut roots, &path, directory)?;
+        if let Some(alias) =
+            add_watch_target(context, &ignored, &mut roots, &path, directory)?
+        {
+            let jsonl_only = directory && discovery.task_policies.get(&path) == Some(&true);
+            if jsonl_only {
+                policy_aliases.push((path.clone(), alias.clone()));
+            }
+            policy_scopes.push(LocalSourceWatchPolicyScope {
+                path: alias,
+                is_directory: directory,
+                jsonl_only,
+            });
+        }
     }
     // A directory task already owns every descendant file and WAL. Retaining
     // one watch root per historical transcript would defeat the bounded lease.
@@ -736,35 +826,65 @@ pub fn capture_local_source_watch_manifest(
             .iter()
             .any(|root| path != root && path.starts_with(root))
     });
-    let add = |path: &Path,
-               kind: ProbeKind,
-               required: bool,
-               roots: &mut BTreeMap<PathBuf, bool>|
+    let add_dependency_policy = |scopes: &mut Vec<LocalSourceWatchPolicyScope>, path: &Path| {
+        // Exceptions only matter inside a restricted producer root. Do not
+        // retain a second path list for every unrestricted historical source.
+        if !scopes.iter().any(|scope| {
+            !scope.jsonl_only
+                && (scope.path == path || (scope.is_directory && path.starts_with(&scope.path)))
+        }) && scopes
+            .iter()
+            .any(|scope| scope.jsonl_only && scope.is_directory && path.starts_with(&scope.path))
+        {
+            scopes.push(LocalSourceWatchPolicyScope {
+                path: path.to_path_buf(),
+                is_directory: false,
+                jsonl_only: false,
+            });
+        }
+    };
+    let mut add = |path: &Path,
+                   kind: ProbeKind,
+                   required: bool,
+                   roots: &mut BTreeMap<PathBuf, bool>|
      -> Result<(), String> {
         if ignored.contains(&path.to_path_buf()) || !context.admits_scan_root(path) {
             return Ok(());
         }
         store.insert(path, kind, required)?;
-        add_watch_target(context, &ignored, roots, path, kind == ProbeKind::Directory)?;
+        let alias =
+            add_watch_target(context, &ignored, roots, path, kind == ProbeKind::Directory)?;
+        // Reuse watch registration's resolution for every admitted producer
+        // and dependency, including physical targets under another root.
+        for target in std::iter::once(path).chain(alias.as_deref()) {
+            if target.as_os_str().as_encoded_bytes().ends_with(b".jsonl") {
+                continue;
+            }
+            add_dependency_policy(&mut policy_scopes, target);
+            for (declared, physical) in &policy_aliases {
+                if let Ok(relative) = target.strip_prefix(physical) {
+                    add_dependency_policy(&mut policy_scopes, &declared.join(relative));
+                }
+            }
+        }
         Ok(())
     };
     for client in ClientId::iter() {
-        // Consume scanner-owned vectors; no second whole-history path/sample map.
-        for path in std::mem::take(scan.get_mut(client)) {
+        for path in scan.get(client) {
             if matches!(
                 client,
                 ClientId::Hermes | ClientId::Zed | ClientId::MiMoCode | ClientId::AntigravityCli
             ) {
-                add(&path, ProbeKind::Database, true, &mut roots)?;
-                add(&suffix(&path, "-wal"), ProbeKind::Wal, false, &mut roots)?;
+                add(path, ProbeKind::Database, true, &mut roots)?;
+                add(&suffix(path, "-wal"), ProbeKind::Wal, false, &mut roots)?;
                 continue;
             }
-            add(&path, ProbeKind::File, true, &mut roots)?;
+            add(path, ProbeKind::File, true, &mut roots)?;
             // Freeze the parser's own dependency enumeration at capture only.
             let fingerprint = match client {
                 ClientId::Claude => {
                     match SourceFingerprint::check_claude_code_path_with_home_samples_only(
-                        &path,
+                        path,
                         None,
                         Some(context.home_dir()),
                     ) {
@@ -772,24 +892,20 @@ pub fn capture_local_source_watch_manifest(
                         _ => None,
                     }
                 }
-                ClientId::Droid => SourceFingerprint::from_droid_path(&path),
-                ClientId::Kimi => SourceFingerprint::from_kimi_path(&path),
+                ClientId::Droid => SourceFingerprint::from_droid_path(path),
+                ClientId::Kimi => SourceFingerprint::from_kimi_path(path),
                 ClientId::RooCode | ClientId::KiloCode | ClientId::Cline => {
-                    SourceFingerprint::from_roo_path(&path)
+                    SourceFingerprint::from_roo_path(path)
                 }
-                ClientId::Jcode => SourceFingerprint::from_jcode_path(&path),
-                ClientId::Grok => SourceFingerprint::from_grok_path(&path),
-                ClientId::Kiro => SourceFingerprint::from_kiro_path(&path),
+                ClientId::Jcode => SourceFingerprint::from_jcode_path(path),
+                ClientId::Grok => SourceFingerprint::from_grok_path(path),
+                ClientId::Kiro => SourceFingerprint::from_kiro_path(path),
                 _ => continue,
             }
             .ok_or_else(|| "source dependency capture failed".to_owned())?;
             for related in fingerprint.related_files {
-                add(
-                    &related.path.into_path_buf(),
-                    ProbeKind::File,
-                    false,
-                    &mut roots,
-                )?;
+                let path = related.path.into_path_buf();
+                add(&path, ProbeKind::File, false, &mut roots)?;
             }
         }
     }
@@ -846,12 +962,17 @@ pub fn capture_local_source_watch_manifest(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(LocalSourceWatchManifest {
-        roots,
-        ignored,
-        ignored_rules,
-        known: Mutex::new(store),
-    })
+    Ok((
+        LocalSourceWatchManifest {
+            roots,
+            ignored,
+            ignored_rules,
+            policy_scopes,
+            known: Arc::new(Mutex::new(store)),
+            overlay: BTreeMap::new(),
+        },
+        scan,
+    ))
 }
 
 /// Parser sibling paths for a hinted primary, mirroring capture's frozen
@@ -905,22 +1026,23 @@ fn add_watch_target(
     roots: &mut BTreeMap<PathBuf, bool>,
     path: &Path,
     directory: bool,
-) -> Result<(), String> {
-    let mut insert = |target: PathBuf| {
-        if context.admits_scan_root(&target)
-            && !ignored.contains(&target)
+) -> Result<Option<PathBuf>, String> {
+    let mut insert = |target: &Path| {
+        if context.admits_scan_root(target)
+            && !ignored.iter().any(|ignored| ignored == target)
             && !roots
                 .iter()
                 .any(|(root, kind)| *kind && target.starts_with(root))
         {
-            roots.insert(target, directory);
+            roots.insert(target.to_path_buf(), directory);
         }
     };
-    insert(path.to_path_buf());
-    if let Some(alias) = resolved_alias(path) {
+    insert(path);
+    let alias = resolved_alias(path).filter(|alias| alias != path);
+    if let Some(alias) = &alias {
         insert(alias);
     }
-    Ok(())
+    Ok(alias)
 }
 
 fn resolved_alias(path: &Path) -> Option<PathBuf> {

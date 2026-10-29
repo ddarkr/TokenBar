@@ -199,6 +199,30 @@ final class LocalSourceHints {
                    && nested.hint(for: NativePath("/fixture/home/unrelated")!, flags: created) == nil,
                    "collapsed watches preserve exact source events, recovery and unrelated-sibling filtering")
         } else { expect(false, "nested watch manifest decodes") }
+        let policyRoot = LocalSourceWatchRoot(sourceRootURL: "file:///fixture/omp", watchRootURL: "file:///fixture", isDirectory: true)
+        let restricted = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp", isDirectory: true, policy: "jsonlOnly")
+        let policyFilter = Filter(LocalSourceWatchManifest(roots: [policyRoot], ignoredFileURLs: [], policyScopes: [restricted]))
+        let createFile = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile)
+        let renamed = UInt32(kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsFile)
+        func policyHint(_ path: String, _ flags: UInt32) -> Hint? {
+            policyFilter.hint(for: NativePath(path)!, flags: flags)
+        }
+        expect(policyHint("/fixture/omp/cache.bin", createFile) == nil
+               && policyHint("/fixture/omp/new.jsonl", createFile)?.topology == true
+               && policyHint("/fixture/omp/cache.bin", renamed)?.topology == true
+               && policyHint("/fixture/omp/subdir", created)?.topology == true,
+               "only proven irrelevant regular file events are suppressed")
+        let dependency = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/cache.bin", isDirectory: false)
+        let overlap = Filter(LocalSourceWatchManifest(roots: [policyRoot], ignoredFileURLs: [], policyScopes: [restricted, dependency]))
+        expect(overlap.hint(for: NativePath("/fixture/omp/cache.bin")!, flags: createFile)?.topology == true,
+               "explicit dependencies defeat restrictive scan policies")
+        let permissive = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/nested", isDirectory: true)
+        let mixedPolicy = Filter(LocalSourceWatchManifest(roots: [policyRoot], ignoredFileURLs: [], policyScopes: [restricted, permissive]))
+        expect(mixedPolicy.hint(for: NativePath("/fixture/omp/nested/cache.bin")!, flags: createFile)?.topology == true
+               && policyHint("/fixture/omp/cache.bin", modified | 0x80000000)?.topology == true
+               && policyHint("/fixture/omp/link", UInt32(kFSEventStreamEventFlagItemIsSymlink | kFSEventStreamEventFlagItemCreated))?.topology == true
+               && policyHint("/fixture/omp/cache.bin", UInt32(kFSEventStreamEventFlagMustScanSubDirs))?.topology == true,
+               "overlapping permissive producers and ambiguous events remain authoritative")
         resourceSelfTest(expect)
         expect(hint("/fixture/home/unrelated/file") == nil,
                "broad recovery anchor rejects unrelated home events")
@@ -398,6 +422,11 @@ final class LocalSourceHints {
             let anchor: NativePath
             let isDirectory: Bool
         }
+        struct PolicyScope: Sendable {
+            let path: NativePath
+            let isDirectory: Bool
+            let jsonlOnly: Bool
+        }
         // NSRegularExpression is immutable and supports concurrent matching. Parent identity
         // remains native bytes; a rule can only ignore one basename in that exact directory.
         struct OwnedWriteRule: @unchecked Sendable {
@@ -414,6 +443,8 @@ final class LocalSourceHints {
             }
         }
         let roots: [Root]
+        let policyScopes: [PolicyScope]
+        let validPolicies: Bool
         let anchors: [NativePath]
         let ignored: Set<NativePath>
         let ignoredRules: [OwnedWriteRule]
@@ -443,6 +474,18 @@ final class LocalSourceHints {
                 anchors.append(anchor)
             }
             self.anchors = anchors
+            var policyScopes: [PolicyScope] = []
+            var validPolicies = !manifest.policyScopes.isEmpty
+            for scope in manifest.policyScopes {
+                guard let path = NativePath(fileURL: scope.pathURL) else {
+                    validPolicies = false
+                    continue
+                }
+                policyScopes.append(PolicyScope(path: path, isDirectory: scope.isDirectory,
+                                                jsonlOnly: scope.policy == "jsonlOnly"))
+            }
+            self.policyScopes = policyScopes
+            self.validPolicies = validPolicies
             self.unsupportedRoots = unsupportedRoots
             var ignored: Set<NativePath> = []
             var unsupportedIgnored = 0
@@ -497,6 +540,38 @@ final class LocalSourceHints {
             }
             guard !ignored.contains(path), !ignoredRules.contains(where: { $0.matches(path) })
             else { return nil }
+            // Only unambiguous regular files can be excluded. Unknown flags,
+            // renames and recovery roots remain authoritative topology hints.
+            let allowedFlags = UInt32(kFSEventStreamEventFlagItemIsFile
+                | kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
+                | kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemInodeMetaMod
+                | kFSEventStreamEventFlagItemFinderInfoMod | kFSEventStreamEventFlagItemChangeOwner
+                | kFSEventStreamEventFlagItemXattrMod)
+            let definiteChange = UInt32(kFSEventStreamEventFlagItemCreated
+                | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemModified
+                | kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemFinderInfoMod
+                | kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod)
+            if flags & ~allowedFlags != 0 {
+                return roots.contains(where: {
+                    $0.source == path || ($0.isDirectory && $0.source.contains(path))
+                        || ($0.anchor.contains(path) && path.contains($0.source))
+                }) ? Hint(topology: true) : nil
+            }
+            if validPolicies, flags & ~allowedFlags == 0, flags & definiteChange != 0,
+               flags & UInt32(kFSEventStreamEventFlagItemIsFile) != 0,
+               String(bytes: path.bytes, encoding: .utf8) != nil,
+               !path.bytes.suffix(6).elementsEqual(".jsonl".utf8) {
+                var covered = false
+                var unrestricted = false
+                for scope in policyScopes where scope.path == path || (scope.isDirectory && scope.path.contains(path)) {
+                    covered = true
+                    if !scope.isDirectory || scope.path == path || !scope.jsonlOnly {
+                        unrestricted = true
+                        break
+                    }
+                }
+                if covered && !unrestricted { return nil }
+            }
             let structural = UInt32(kFSEventStreamEventFlagItemCreated
                 | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed
                 | kFSEventStreamEventFlagItemIsSymlink)

@@ -158,9 +158,6 @@ pub(crate) fn publish_sources_on(db: &Connection, generation: i64) -> Result<(),
         [generation],
         |row| row.get(0),
     ))?;
-    // Index reuse compares the old and new source sets after the pointer switch.
-    // Keep the old descriptors visible until publication GC retires their header.
-    sql(db.execute(&format!("INSERT INTO sq_scope_source_pins SELECT s.current_generation,{FIELDS} FROM sq_scope_source_current c JOIN sq_scopes s ON s.id=c.scope_id WHERE c.scope_id=?1 AND s.current_generation IS NOT NULL"), [scope]))?;
     sql(db.execute("DELETE FROM sq_scope_source_current AS c WHERE scope_id=?1 AND NOT EXISTS(SELECT 1 FROM sq_scope_source_pins n WHERE n.scope_generation=?2 AND n.kind=c.kind AND n.lane=c.lane AND n.source_order=c.source_order)", params![scope, generation]))?;
     sql(db.execute("INSERT INTO sq_scope_source_current SELECT ?1,kind,lane,source_order,path,cache_source_id,cache_generation,generation,tag,headless,workspace,workspace_label,phase FROM sq_scope_source_pins WHERE scope_generation=?2 ON CONFLICT(scope_id,kind,lane,source_order) DO UPDATE SET path=excluded.path,cache_source_id=excluded.cache_source_id,cache_generation=excluded.cache_generation,generation=excluded.generation,tag=excluded.tag,headless=excluded.headless,workspace=excluded.workspace,workspace_label=excluded.workspace_label,phase=excluded.phase WHERE (sq_scope_source_current.path,sq_scope_source_current.cache_source_id,sq_scope_source_current.cache_generation,sq_scope_source_current.generation,sq_scope_source_current.tag,sq_scope_source_current.headless,sq_scope_source_current.workspace,sq_scope_source_current.workspace_label,sq_scope_source_current.phase) IS NOT (excluded.path,excluded.cache_source_id,excluded.cache_generation,excluded.generation,excluded.tag,excluded.headless,excluded.workspace,excluded.workspace_label,excluded.phase)", params![scope, generation]))?;
     sql(db.execute(
@@ -226,7 +223,13 @@ mod tests {
         publish_sources_on(&db, 3).unwrap();
         db.execute_batch("UPDATE sq_scopes SET current_generation=3; UPDATE sq_scope_generations SET complete=1 WHERE id=3; COMMIT").unwrap();
         let after = rows(&db);
-        assert_eq!(after, before);
+        assert_eq!(
+            after,
+            before
+                .into_iter()
+                .filter(|row| row[0] != rusqlite::types::Value::Integer(2))
+                .collect::<Vec<_>>()
+        );
         assert!(publish_sources_on(&db, 3).is_err());
     }
 }

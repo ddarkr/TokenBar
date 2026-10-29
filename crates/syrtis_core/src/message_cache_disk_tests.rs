@@ -67,6 +67,220 @@ fn publish(
 }
 
 #[test]
+fn authoritative_empty_publication_reuses_only_validated_empty_history() {
+    let root = TempDir::new().unwrap();
+    let path = source(root.path(), "session.jsonl");
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    for client in [
+        ClientId::Antigravity,
+        ClientId::AntigravityCli,
+        ClientId::Grok,
+    ] {
+        let identity = CacheIdentity::for_client(client);
+        let first = publish(&cache, identity, &path, &[]);
+        cache
+            .with_database(Some(identity), |db| {
+                db.execute(
+                    "UPDATE mc_sources SET active=0 WHERE id=?1",
+                    [first.source_id],
+                )
+                .map_err(sql_error)?;
+                Ok(())
+            })
+            .unwrap();
+        let mut produced = false;
+        let mut registered = false;
+        let second = cache
+            .write_source(
+                identity,
+                &path,
+                SourceFingerprint::from_path(&path).unwrap(),
+                Some(&first),
+                None,
+                None,
+                &mut |_| {},
+                &mut |db, metadata| {
+                    registered = true;
+                    let active: bool = db
+                        .query_row(
+                            "SELECT active FROM mc_sources WHERE id=?1",
+                            [metadata.source_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(sql_error)?;
+                    assert!(active);
+                    Ok(())
+                },
+                |_| {
+                    produced = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(produced && registered);
+        assert_eq!(first.generation, second.generation);
+        let failed = cache.write_source(
+            identity,
+            &path,
+            SourceFingerprint::from_path(&path).unwrap(),
+            Some(&second),
+            None,
+            None,
+            &mut |_| {},
+            &mut |_, _| panic!("failed producer published"),
+            |_| Err("read failed".into()),
+        );
+        assert!(failed.is_err());
+        assert_eq!(
+            cache.metadata(identity, &path).unwrap().unwrap().generation,
+            first.generation
+        );
+
+        // A writer that observed the old empty generation must retain a newer
+        // concurrent writer's facts rather than reusing its empty generation.
+        let populated = publish(&cache, identity, &path, &[message("shared", 73)]);
+        let merged = cache
+            .write_source(
+                identity,
+                &path,
+                SourceFingerprint::from_path(&path).unwrap(),
+                Some(&second),
+                None,
+                None,
+                &mut |_| {},
+                &mut |_, _| Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_ne!(merged.generation, populated.generation);
+        assert_eq!(rows(&cache, &merged)[0].0.tokens.input, 73);
+    }
+}
+#[test]
+fn empty_reuse_requires_current_cache_and_an_empty_cacheable_parse() {
+    let root = TempDir::new().unwrap();
+    let path = source(root.path(), "session.jsonl");
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    for client in [
+        ClientId::Antigravity,
+        ClientId::AntigravityCli,
+        ClientId::Grok,
+    ] {
+        let identity = CacheIdentity::for_client(client);
+        let first = publish(&cache, identity, &path, &[]);
+        cache
+            .with_database(Some(identity), |db| {
+                db.execute(
+                    "UPDATE mc_versions SET parser_version=?3 WHERE source_id=?1 AND generation=?2",
+                    params![
+                        first.source_id,
+                        first.generation,
+                        identity.parser_version - 1
+                    ],
+                )
+                .map_err(sql_error)?;
+                Ok(())
+            })
+            .unwrap();
+        let current = publish(&cache, identity, &path, &[]);
+        assert_ne!(current.generation, first.generation);
+        cache.with_database(Some(identity), |db| {
+            db.execute("UPDATE mc_versions SET format_version=4 WHERE source_id=?1 AND generation=?2",
+                params![current.source_id, current.generation]).map_err(sql_error)?;
+            db.execute("UPDATE mc_generation_storage SET format_version=4 WHERE source_id=?1 AND generation=?2",
+                params![current.source_id, current.generation]).map_err(sql_error)?;
+            seal_storage_reference(db, current.source_id, current.generation)?;
+            Ok(())
+        }).unwrap();
+        let prior = current.generation;
+        let current = publish(&cache, identity, &path, &[]);
+        assert_ne!(current.generation, prior);
+
+        // Matching fingerprints do not prove the parse is empty or complete.
+        let incomplete = cache
+            .write_source(
+                identity,
+                &path,
+                SourceFingerprint::from_path(&path).unwrap(),
+                Some(&current),
+                None,
+                None,
+                &mut |_| {},
+                &mut |_, _| Ok(()),
+                |writer| writer.set_cacheable(false),
+            )
+            .unwrap();
+        assert_ne!(incomplete.generation, current.generation);
+        assert!(!incomplete.cacheable);
+        let empty = publish(&cache, identity, &path, &[]);
+        assert_ne!(empty.generation, incomplete.generation);
+        let populated = publish(&cache, identity, &path, &[message("new", 73)]);
+        assert_ne!(populated.generation, empty.generation);
+        assert_eq!(rows(&cache, &populated)[0].0.tokens.input, 73);
+    }
+}
+
+#[test]
+fn empty_publication_rejects_changed_wal_and_grok_sibling() {
+    let root = TempDir::new().unwrap();
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    for client in [ClientId::AntigravityCli, ClientId::Grok] {
+        let dir = TempDir::new().unwrap();
+        let path = source(
+            dir.path(),
+            if client == ClientId::Grok {
+                "updates.jsonl"
+            } else {
+                "session.db"
+            },
+        );
+        let sibling = if client == ClientId::Grok {
+            dir.path().join("signals.json")
+        } else {
+            append_path_suffix(&path, "-wal")
+        };
+        let fingerprint = if client == ClientId::Grok {
+            SourceFingerprint::from_grok_path(&path).unwrap()
+        } else {
+            SourceFingerprint::from_sqlite_path(&path).unwrap()
+        };
+        let identity = CacheIdentity::for_client(client);
+        let first = cache
+            .write_source(
+                identity,
+                &path,
+                fingerprint.clone(),
+                None,
+                None,
+                None,
+                &mut |_| {},
+                &mut |_, _| Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let failed = cache.write_source(
+            identity,
+            &path,
+            fingerprint,
+            Some(&first),
+            None,
+            None,
+            &mut |_| {},
+            &mut |_, _| panic!("changed sibling published"),
+            |_| {
+                fs::write(&sibling, b"changed").unwrap();
+                Ok(())
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(
+            cache.metadata(identity, &path).unwrap().unwrap().generation,
+            first.generation
+        );
+    }
+}
+
+#[test]
 fn ingestion_preserves_existing_recovery_without_creating_one() {
     let sources = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
@@ -165,6 +379,29 @@ fn pi_resume_column_addition_preserves_old_source_free_stores() {
     let old = read_version(&db, metadata.source_id, metadata.generation).unwrap();
     assert!(old.metadata.pi_incremental.is_none());
     validate_stored_generation(&db, &old).unwrap();
+    // The independent reader remains open across external schema changes.
+    // Both legacy schema versions can omit this additive column.
+    db.execute("UPDATE mc_meta SET value=1 WHERE key='schema_version'", []).unwrap();
+    assert!(read_version(&db, metadata.source_id, metadata.generation).unwrap().metadata.pi_incremental.is_none());
+    db.execute("UPDATE mc_meta SET value=2 WHERE key='schema_version'", []).unwrap();
+    let writer = Connection::open(root.path().join("source-message-cache.sqlite3")).unwrap();
+    writer.execute_batch("ALTER TABLE mc_versions ADD COLUMN pi_resume BLOB").unwrap();
+    let state = sessions::pi::PiIncrementalCache {
+        session_id: Some("added".to_string()),
+        ..Default::default()
+    };
+    let bytes = encode(&state).unwrap();
+    let payload = encode(&(bytes.clone(), Sha256::digest(&bytes).to_vec())).unwrap();
+    writer.execute("UPDATE mc_versions SET pi_resume=?3 WHERE source_id=?1 AND generation=?2",
+        params![metadata.source_id, metadata.generation, payload]).unwrap();
+    let current = read_version(&db, metadata.source_id, metadata.generation).unwrap();
+    assert_eq!(current.metadata.pi_incremental.unwrap().session_id.as_deref(), Some("added"));
+    writer.execute("UPDATE mc_versions SET pi_resume=?3 WHERE source_id=?1 AND generation=?2",
+        params![metadata.source_id, metadata.generation, encode(&(bytes, vec![0u8; 32])).unwrap()]).unwrap();
+    assert!(read_version(&db, metadata.source_id, metadata.generation).is_err());
+    writer.execute_batch("ALTER TABLE mc_versions DROP COLUMN pi_resume").unwrap();
+    assert!(read_version(&db, metadata.source_id, metadata.generation).unwrap().metadata.pi_incremental.is_none());
+    drop(writer);
     drop(db);
     let upgraded = SourceMessageCache::open_from_root(Some(root.path()));
     let current = upgraded.metadata(identity, &path).unwrap().unwrap();

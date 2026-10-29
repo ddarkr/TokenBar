@@ -68,18 +68,43 @@ public struct LocalSourceOwnedWriteRule: Codable, Hashable, Sendable {
     }
 }
 
+public struct LocalSourceWatchPolicyScope: Codable, Hashable, Sendable {
+    public let pathURL: String
+    public let isDirectory: Bool
+    public let policy: String?
+
+    public init(pathURL: String, isDirectory: Bool, policy: String? = nil) {
+        self.pathURL = pathURL
+        self.isDirectory = isDirectory
+        self.policy = policy
+    }
+}
+
 public struct LocalSourceWatchManifest: Codable, Sendable {
     public let roots: [LocalSourceWatchRoot]
     public let ignoredFileURLs: [String]
     public let ignoredBasenameRules: [LocalSourceOwnedWriteRule]
+    public let policyScopes: [LocalSourceWatchPolicyScope]
 
     public init(
         roots: [LocalSourceWatchRoot], ignoredFileURLs: [String],
-        ignoredBasenameRules: [LocalSourceOwnedWriteRule] = []
+        ignoredBasenameRules: [LocalSourceOwnedWriteRule] = [],
+        policyScopes: [LocalSourceWatchPolicyScope] = []
     ) {
         self.roots = roots
         self.ignoredFileURLs = ignoredFileURLs
         self.ignoredBasenameRules = ignoredBasenameRules
+        self.policyScopes = policyScopes
+    }
+
+    private enum CodingKeys: String, CodingKey { case roots, ignoredFileURLs, ignoredBasenameRules, policyScopes }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        roots = try values.decode([LocalSourceWatchRoot].self, forKey: .roots)
+        ignoredFileURLs = try values.decode([String].self, forKey: .ignoredFileURLs)
+        ignoredBasenameRules = try values.decodeIfPresent([LocalSourceOwnedWriteRule].self, forKey: .ignoredBasenameRules) ?? []
+        policyScopes = try values.decodeIfPresent([LocalSourceWatchPolicyScope].self, forKey: .policyScopes) ?? []
     }
 }
 

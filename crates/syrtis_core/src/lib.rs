@@ -52,7 +52,7 @@ pub use source_context::{
 };
 pub use source_watch::{
     capture_local_source_watch_manifest, LocalSourceOwnedWriteRule, LocalSourceVerification,
-    LocalSourceWatchManifest, LocalSourceWatchRoot,
+    LocalSourceWatchManifest, LocalSourceWatchPolicyScope, LocalSourceWatchRoot,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2875,6 +2875,26 @@ pub fn synchronize_local_usage(
     ingest_local_usage(context, &clients, options.modified_after, selection)
 }
 
+/// Capture watch observations before ingestion and reuse that discovery for it.
+pub fn synchronize_local_usage_with_manifest(
+    context: &ResolvedLocalSourceContext,
+    mut options: LocalParseOptions,
+    selection: LocalUsageSelection,
+) -> Result<(LocalSourceWatchManifest, LocalUsageSnapshot), String> {
+    let clients = local_usage_clients(options.clients.take(), selection);
+    options.clients = Some(clients.clone());
+    let (manifest, scan) = source_watch::prepare_local_source_watch_manifest(context, &options)?;
+    let (snapshot, _) = ingest_local_usage_with_scan(
+        context,
+        &clients,
+        options.modified_after,
+        selection,
+        false,
+        Some(scan),
+    )?;
+    Ok((manifest, snapshot))
+}
+
 fn local_usage_clients(
     clients: Option<Vec<String>>,
     selection: LocalUsageSelection,
@@ -2988,8 +3008,18 @@ fn scan_usage_sources(
     modified_after: Option<u64>,
     selection: LocalUsageSelection,
 ) -> Result<scanner::ScanResult, String> {
-    let mut scan = scanner::scan_all_clients_with_source_context(context, clients)
+    let scan = scanner::scan_all_clients_with_source_context(context, clients)
         .map_err(|error| error.to_string())?;
+    finish_usage_scan(context, clients, modified_after, selection, scan)
+}
+
+fn finish_usage_scan(
+    context: &ResolvedLocalSourceContext,
+    clients: &[String],
+    modified_after: Option<u64>,
+    selection: LocalUsageSelection,
+    mut scan: scanner::ScanResult,
+) -> Result<scanner::ScanResult, String> {
     if let Some(error) = &scan.discovery_error {
         return Err(error.clone());
     }
@@ -3043,12 +3073,26 @@ fn ingest_local_usage_inner(
     mode: LocalUsageSelection,
     prepare: bool,
 ) -> Result<(LocalUsageSnapshot, store_query::QueryState), String> {
+    ingest_local_usage_with_scan(source_context, clients, modified_after, mode, prepare, None)
+}
+
+fn ingest_local_usage_with_scan(
+    source_context: &ResolvedLocalSourceContext,
+    clients: &[String],
+    modified_after: Option<u64>,
+    mode: LocalUsageSelection,
+    prepare: bool,
+    scan: Option<scanner::ScanResult>,
+) -> Result<(LocalUsageSnapshot, store_query::QueryState), String> {
     use message_cache::{CacheIdentity, SourceFingerprint};
     use store_query::{ingest_sources, stage_claude, stage_codex, QueryState, SelectionMode};
     let home_dir = source_context.home_dir();
     let _storage_management = disk_usage::ingestion_guard(source_context.usage_dir())?;
     let local_clients = mode == SelectionMode::LocalClients;
-    let scan_result = scan_usage_sources(source_context, clients, modified_after, mode)?;
+    let scan_result = match scan {
+        Some(scan) => finish_usage_scan(source_context, clients, modified_after, mode, scan)?,
+        None => scan_usage_sources(source_context, clients, modified_after, mode)?,
+    };
     let headless_roots = scanner::headless_roots_with_source_context(source_context)
         .map_err(|error| error.to_string())?;
     // Durable usage facts live in the app-owned usage root, never the cache.
@@ -3661,6 +3705,18 @@ where
         return Err("usage query range is reversed".into());
     }
     (|| {
+        // Public queries already detached their canonical reader. One TEMP
+        // transaction avoids journaling every buffered row independently.
+        let output_transaction = if buffer {
+            Some(
+                query
+                    .connection()
+                    .unchecked_transaction()
+                    .map_err(|error| error.to_string())?,
+            )
+        } else {
+            None
+        };
         // Marker lifetime is owned by preparation (`prepare_query` resets at
         // entry; `take_report_reused` consumes at dispatch). The fold keeps
         // eligibility-before-selection and never clears here.
@@ -3812,6 +3868,9 @@ where
             })
         };
         for_each_usage_lane(mode, &mut emit_lane)?;
+        if let Some(transaction) = output_transaction {
+            transaction.commit().map_err(|error| error.to_string())?;
+        }
         if buffer {
             query.visit_output(options, &mut |message| sink(message))?;
         }
@@ -22386,6 +22445,15 @@ mod tests {
             super::LocalUsageSelection::Report,
         )
         .unwrap();
+        let mut expected = Vec::new();
+        super::visit_priced_local_usage_snapshot(
+            &snapshot,
+            None,
+            super::LocalUsageQuery::compact(),
+            &|_| true,
+            &mut |message| expected.push(bincode::serialize(message).unwrap()),
+        )
+        .unwrap();
         // Corrupt one cached row payload AFTER ingestion: whichever fold hits
         // it must fail whole, before any caller-visible partial output. The
         // canonical txn is released before callbacks (unpin precedes the fold),
@@ -22393,30 +22461,12 @@ mod tests {
         // checksum/deserialize error on it.
         let db_path = crate::paths::get_usage_dir().join("source-message-cache.sqlite3");
         let db = rusqlite::Connection::open(&db_path).unwrap();
-        let victim: Result<(i64, i64, i64), _> = db.query_row(
-            "SELECT source_id, generation, ordinal FROM mc_rows ORDER BY source_id DESC, ordinal DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        );
-        let Ok((source_id, generation, ordinal)) = victim else {
-            // No cache rows (e.g. lane selection changed): healthy-fold
-            // agreement below still pins direct == buffered success.
-            let mut buffered = 0usize;
-            let ok_buffered = super::visit_priced_local_usage_snapshot(
-                &snapshot,
-                None,
-                super::LocalUsageQuery::compact(),
-                &|_| true,
-                &mut |_| buffered += 1,
-            )
-            .is_ok();
-            let mut folded = 0usize;
-            let ok_direct =
-                super::fold_usage_snapshot_direct(&snapshot, None, &|_| true, &mut |_| folded += 1)
-                    .is_ok();
-            assert!(ok_buffered && ok_direct && buffered == folded);
-            return;
-        };
+        let (source_id, generation, ordinal, payload, digest):
+            (i64, i64, i64, Vec<u8>, Vec<u8>) = db.query_row(
+                "SELECT source_id, generation, ordinal, message, digest FROM mc_rows ORDER BY source_id DESC, ordinal DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            ).unwrap();
         db.execute(
             "UPDATE mc_rows SET message = zeroblob(4), digest = zeroblob(32) WHERE source_id = ?1 AND generation = ?2 AND ordinal = ?3",
             rusqlite::params![source_id, generation, ordinal],
@@ -22439,5 +22489,25 @@ mod tests {
         assert!(direct.is_err(), "direct fold must fail on the same row");
         // Partial aggregate state lives in the caller and is dropped with the
         // `Err`: nothing publishes.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "UPDATE mc_rows SET message=?4,digest=?5 WHERE source_id=?1 AND generation=?2 AND ordinal=?3",
+            rusqlite::params![source_id, generation, ordinal, payload, digest],
+        )
+        .unwrap();
+        drop(db);
+        let mut recovered = Vec::new();
+        super::visit_priced_local_usage_snapshot(
+            &snapshot,
+            None,
+            super::LocalUsageQuery::compact(),
+            &|_| true,
+            &mut |message| recovered.push(bincode::serialize(message).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            recovered, expected,
+            "failed output batching must remain retryable"
+        );
     }
 }

@@ -253,6 +253,14 @@ mod tests {
             {"id":"account","kind":"quota","clientId":"claude"}
         ]);
         let first = data(ffi(&json!({"scopes":scopes}), crate::tb_local_usage_sync));
+        let policies = first["watchManifest"]["policyScopes"].as_array().unwrap();
+        assert!(policies.iter().any(|scope| {
+            scope["pathURL"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/.omp/agent/sessions"))
+                && scope["isDirectory"] == true
+                && scope["policy"] == "jsonlOnly"
+        }));
         let token = first["leaseToken"].as_str().unwrap();
         assert_eq!(
             query_at(token, "all", "graph", now)["summary"]["totalTokens"],
