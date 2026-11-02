@@ -1193,6 +1193,74 @@ fn pi_family_row(id: &str, second: u32, input: i64) -> String {
         + "\n"
 }
 
+#[test]
+fn usage_free_appends_keep_settled_scope_for_full_and_targeted_sync() {
+    use std::io::Write;
+    for targeted in [false, true] {
+        for mode in [crate::LocalUsageSelection::Report, crate::LocalUsageSelection::LocalClients] {
+            let home = TempDir::new().unwrap();
+            let context = context(home.path(), Default::default());
+            let path = context.resolve_client_path(ClientId::Omp).unwrap()
+                .join("project/session.jsonl");
+            write(&path, (pi_family_header().to_owned() + &pi_family_row("first", 1, 10)).as_bytes());
+            let opts = options("omp");
+            let cache = crate::message_cache::SourceMessageCache::open_from_root(Some(context.usage_dir()));
+            let identity = crate::message_cache::CacheIdentity::for_client(ClientId::Omp);
+            crate::synchronize_local_usage(&context, opts.clone(), mode).unwrap();
+            let mut snapshot = crate::synchronize_local_usage(&context, opts.clone(), mode).unwrap();
+            let sync = |previous: &crate::LocalUsageSnapshot| {
+                if targeted {
+                    crate::try_synchronize_local_usage_sources(
+                        &context, opts.clone(), mode, previous, std::slice::from_ref(&path),
+                    ).unwrap().unwrap()
+                } else {
+                    crate::synchronize_local_usage(&context, opts.clone(), mode).unwrap()
+                }
+            };
+            let append = |line: &str| {
+                fs::OpenOptions::new().append(true).open(&path).unwrap()
+                    .write_all(line.as_bytes()).unwrap();
+            };
+            let user = |id: &str| serde_json::json!({
+                "type":"message", "id":id, "timestamp":"2026-01-01T00:00:02Z",
+                "message":{"role":"user","content":"hello"}
+            }).to_string() + "\n";
+            // The first miss can legitimately change Report's warm/cold phase.
+            append(&user("settle"));
+            snapshot = sync(&snapshot);
+            let baseline_generation = snapshot.generation();
+            let baseline_rows = incremental_rows(&snapshot);
+            assert_eq!(baseline_rows.iter().map(|row| row.tokens.input).collect::<Vec<_>>(), vec![10]);
+            let baseline_rows = serde_json::to_value(baseline_rows).unwrap();
+            let db = Connection::open(context.usage_dir().join("source-message-cache.sqlite3")).unwrap();
+            let pinned: i64 = db.query_row(
+                "SELECT cache_generation FROM sq_scope_sources WHERE scope_generation=?1 AND kind='cache' AND lane='omp'",
+                [baseline_generation], |row| row.get(0),
+            ).unwrap();
+            let mut latest = cache.metadata(identity, &path).unwrap().unwrap().generation;
+            for id in ["user-one", "user-two"] {
+                append(&user(id));
+                snapshot = sync(&snapshot);
+                assert_eq!(snapshot.generation(), baseline_generation, "{targeted:?} {mode:?}");
+                assert_eq!(serde_json::to_value(incremental_rows(&snapshot)).unwrap(), baseline_rows);
+                let metadata = cache.metadata(identity, &path).unwrap().unwrap();
+                assert!(metadata.generation > latest);
+                assert_eq!(metadata.pi_incremental.as_ref().unwrap().consumed_offset, metadata.fingerprint.size);
+                latest = metadata.generation;
+                let still_pinned: i64 = db.query_row(
+                    "SELECT cache_generation FROM sq_scope_sources WHERE scope_generation=?1 AND kind='cache' AND lane='omp'",
+                    [snapshot.generation()], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(still_pinned, pinned);
+            }
+            append(&pi_family_row("second", 3, 20));
+            let changed = sync(&snapshot);
+            assert_ne!(changed.generation(), baseline_generation);
+            assert_eq!(incremental_rows(&changed).iter().map(|row| row.tokens.input).collect::<Vec<_>>(), vec![10, 20]);
+        }
+    }
+}
+
 fn pi_family_phases(
     context: &ResolvedLocalSourceContext,
     snapshot: &crate::LocalUsageSnapshot,
