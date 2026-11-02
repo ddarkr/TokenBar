@@ -1392,6 +1392,87 @@ fn simple_report_replay_preserves_order_duplicates_and_retained_precedence() {
         }
     }
 }
+#[test]
+fn report_replay_keeps_order_and_dedup_across_batch_boundaries() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let context = ResolvedLocalSourceContext::capture(
+        Some(home.clone()),
+        false,
+        crate::scanner::ScannerSettings::default(),
+    ).unwrap();
+    let publisher = query(root.path());
+    let clients = vec!["claude".into(), "pi".into(), "amp".into()];
+    let mut snapshot = publisher.begin_scope(
+        root.path(), &context, &clients, None, SelectionMode::Report,
+    ).unwrap();
+    let source = home.join("source");
+    std::fs::write(&source, b"usage-fixture").unwrap();
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    cache.write_source(
+        CacheIdentity::for_client(ClientId::Amp),
+        &source,
+        SourceFingerprint::from_path_samples_only(&source).unwrap(),
+        None, None, None,
+        &mut |_| {},
+        &mut |db, metadata| publisher.register_cache_on(
+            db, &source, metadata, "amp", 0, 0, true, false,
+        ),
+        |writer| {
+            for index in 0..1025 {
+                let key = format!("key-{}", if index == 512 { 0 } else { index });
+                writer.push(
+                    &message("amp", "session", 1_767_225_600_000, Some(&key), index + 1),
+                    false,
+                    false,
+                )?;
+            }
+            Ok(())
+        },
+    ).unwrap();
+    for (client, input) in [(ClientId::Claude, 2000), (ClientId::Pi, 3000)] {
+        let lane = client.as_str();
+        let source = home.join(lane);
+        std::fs::write(&source, b"usage-fixture").unwrap();
+        cache.write_source(
+            CacheIdentity::for_client(client),
+            &source,
+            SourceFingerprint::from_path_samples_only(&source).unwrap(),
+            None, None, None,
+            &mut |_| {},
+            &mut |db, metadata| publisher.register_cache_on(
+                db, &source, metadata, lane, 0, 0, true, false,
+            ),
+            |writer| writer.push(
+                &message(lane, "session", 1_767_225_600_000, Some("key-0"), input),
+                false,
+                false,
+            ),
+        ).unwrap();
+    }
+    publisher.publish(&mut snapshot).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+    let expected: Vec<i64> = (1..=1025).filter(|value| *value != 513).collect();
+    let actual = report_inputs(&snapshot);
+    assert_eq!(
+        actual.iter().copied().filter(|value| *value <= 1025).collect::<Vec<_>>(),
+        expected,
+    );
+    assert_eq!(actual.iter().sum::<i64>(), expected.iter().sum::<i64>() + 5000);
+    let options = crate::ReportOptions {
+        clients: Some(clients),
+        ..Default::default()
+    };
+    for kind in ["graph-best-effort", "models", "hourly", "agents"] {
+        assert_eq!(
+            historical_payload(&snapshot, &options, None, kind, true),
+            historical_payload(&snapshot, &options, None, kind, false),
+            "{kind}",
+        );
+    }
+}
+
 
 #[test]
 fn report_replay_preserves_tied_current_and_pinned_sources() {
@@ -2872,6 +2953,101 @@ fn publish_historical_fixture_with_hours(
         .unwrap();
     publisher.publish(&mut snapshot).unwrap();
     snapshot
+}
+
+#[test]
+fn historical_revalidation_preserves_reports_and_rejects_changed_input_bytes() {
+    // Isolate the process-wide two-reader cap so this always exercises retention.
+    if std::env::var_os("SYRTIS_REVALIDATION_CHILD").is_none() {
+        let home = TempDir::new().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store_query::tests::historical_revalidation_preserves_reports_and_rejects_changed_input_bytes", "--nocapture"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("SYRTIS_REVALIDATION_CHILD", "1")
+            .env("TOKSCALE_PRICING_CACHE_ONLY", "1")
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let context = ResolvedLocalSourceContext::capture(
+        Some(home.clone()), false, crate::scanner::ScannerSettings::default(),
+    ).unwrap();
+    let cache_root = root.path().join("cache");
+    let _amp = publish_historical_fixture(&cache_root, &context, 12, None);
+    let publisher = query(&cache_root);
+    let clients = vec!["amp".into(), "opencode".into()];
+    let mut snapshot = publisher.begin_scope(
+        &cache_root, &context, &clients, None, SelectionMode::Report,
+    ).unwrap();
+    let path = home.join("historical.jsonl");
+    let cache = SourceMessageCache::open_from_root(Some(&cache_root));
+    let metadata = cache.metadata(CacheIdentity::for_client(ClientId::Amp), &path)
+        .unwrap().unwrap();
+    publisher.register_cache(&path, &metadata, "amp", 0, 0, false, false).unwrap();
+    let opencode = home.join("opencode.db");
+    local_fixture(&opencode, &[("a", 17), ("b", 29)]);
+    crate::usage_store::synchronize_opencode_sources(
+        std::slice::from_ref(&opencode), &[], &cache_root,
+        &mut |db, path, sqlite, index, key| publisher.register_opencode(db, path, sqlite, index, key),
+    ).unwrap();
+    publisher.publish(&mut snapshot).unwrap();
+    let options = crate::ReportOptions { clients: Some(clients), ..Default::default() };
+    let expected = historical_payload(&snapshot, &options, None, "models", true);
+    assert!(snapshot.preparation.0.lock().unwrap().is_some());
+    publisher.db.execute("UPDATE mc_meta SET value=value+1 WHERE key='generation'", []).unwrap();
+    assert_eq!(historical_payload(&snapshot, &options, None, "models", true), expected);
+    for table in ["mc_rows", "oc_messages"] {
+        let original: Vec<u8> = publisher.db.query_row(
+            &format!("SELECT message FROM {table} WHERE ordinal=0 LIMIT 1"),
+            [], |row| row.get(0),
+        ).unwrap();
+        // Neither a changed storage class nor a truncated payload may be hidden
+        // by previously verified preparation or durable report checkpoints.
+        for replacement in ["CAST(message AS TEXT)", "x''"] {
+            publisher.db.execute(
+                &format!("UPDATE {table} SET message={replacement} WHERE ordinal=0"), [],
+            ).unwrap();
+            for _ in 0..2 {
+                assert!(crate::get_model_report_from_snapshot(&snapshot, options.clone(), None).is_err(),
+                    "{table}: {replacement}");
+            }
+            publisher.db.execute(
+                &format!("UPDATE {table} SET message=?1 WHERE ordinal=0"), [&original],
+            ).unwrap();
+            assert_eq!(historical_payload(&snapshot, &options, None, "models", true), expected);
+        }
+    }
+    let mut admitted = Vec::new();
+    publisher.db.execute(
+        "UPDATE sq_scope_generations SET complete=0 WHERE id=?1", [snapshot.generation],
+    ).unwrap();
+    if crate::get_model_report_from_snapshot(&snapshot, options.clone(), None).is_ok() {
+        admitted.push("incomplete scope generation");
+    }
+    publisher.db.execute(
+        "UPDATE sq_scope_generations SET complete=1 WHERE id=?1", [snapshot.generation],
+    ).unwrap();
+    assert_eq!(historical_payload(&snapshot, &options, None, "models", true), expected);
+    let trigger: String = publisher.db.query_row(
+        "SELECT sql FROM sqlite_master WHERE name='sq_scope_source_evict'", [], |row| row.get(0),
+    ).unwrap();
+    publisher.db.execute_batch("DROP TRIGGER sq_scope_source_evict").unwrap();
+    if crate::get_model_report_from_snapshot(&snapshot, options.clone(), None).is_ok() {
+        admitted.push("missing source-eviction trigger");
+    }
+    publisher.db.execute_batch(&trigger).unwrap();
+    assert_eq!(historical_payload(&snapshot, &options, None, "models", true), expected);
+    publisher.db.execute(
+        "DELETE FROM sq_scope_generations WHERE id=?1", [snapshot.generation],
+    ).unwrap();
+    if crate::get_model_report_from_snapshot(&snapshot, options, None).is_ok() {
+        admitted.push("missing scope generation");
+    }
+    assert!(admitted.is_empty(), "retained preparation admitted {admitted:?}");
 }
 
 #[test]

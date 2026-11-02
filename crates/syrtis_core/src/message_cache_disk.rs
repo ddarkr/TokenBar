@@ -597,6 +597,46 @@ fn read_version(
     })
 }
 
+/// Compare frozen report facts, not parser cursors or source fingerprints.
+/// Both references must be admitted before trusting their physical identity.
+pub(crate) fn same_report_facts_on(
+    db: &Connection,
+    source_id: i64,
+    old_generation: i64,
+    new_generation: i64,
+) -> Result<bool, String> {
+    let old = read_version(db, source_id, old_generation)?;
+    let new = read_version(db, source_id, new_generation)?;
+    let schema: i64 = db.query_row(
+        "SELECT value FROM mc_meta WHERE key='schema_version'", [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    if schema != SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let storage = |generation| -> Result<(i64, u64, Option<i64>, u32, i64), String> {
+        db.prepare_cached(
+            "SELECT row_generation,row_count,fallback_timestamp,format_version,turn_generation
+             FROM mc_generation_storage WHERE source_id=?1 AND generation=?2",
+        ).map_err(sql_error)?.query_row(params![source_id, generation], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        }).map_err(sql_error)
+    };
+    let (old_rows, old_count, old_fallback, old_format, old_turns) = storage(old_generation)?;
+    let (new_rows, new_count, new_fallback, new_format, new_turns) = storage(new_generation)?;
+    Ok(old_rows == new_rows
+        && old_count == new_count
+        && old_format == new_format
+        && old.parser_version == new.parser_version
+        && old.metadata.cacheable == new.metadata.cacheable
+        && old_turns == new_turns
+        && old.codex_turn_count == new.codex_turn_count
+        && old.codex_turn_digest == new.codex_turn_digest
+        && old.metadata.retained_count == new.metadata.retained_count
+        && old.retained_digest == new.retained_digest
+        && old.metadata.fallback_count == new.metadata.fallback_count
+        && (old.metadata.fallback_count == 0 || old_fallback == new_fallback))
+}
+
 fn admitted(identity: CacheIdentity, version: u32) -> bool {
     version == identity.parser_version || parser_version_is_migratable(identity.namespace, version)
 }
@@ -960,10 +1000,11 @@ impl SourceMessageCache {
         F: FnOnce(&mut SourceRowWriter<'_>) -> Result<(), String>,
     {
         self.with_database(Some(identity),|connection| {
-            let transaction = connection.unchecked_transaction().map_err(sql_error)?;
             // Take the SQLite write lock before reading the previous generation;
             // another writer's committed retained history is part of this merge.
-            transaction.execute("UPDATE mc_meta SET value=value WHERE key='schema_version'",[]).map_err(sql_error)?;
+            let transaction = rusqlite::Transaction::new_unchecked(
+                connection, rusqlite::TransactionBehavior::Immediate,
+            ).map_err(sql_error)?;
             let old = read_metadata(&transaction,identity,path)?;
             let legacy = if identity.scope != [0;32] && retained_history_key_filter(identity.namespace).is_some() {
                 read_metadata(&transaction,CacheIdentity { scope: [0;32],..identity },path)?
@@ -1115,7 +1156,7 @@ impl SourceMessageCache {
                 && query_generation.codex_turn_count == 0 {
                 transaction.execute_batch("ROLLBACK TO empty_publication; RELEASE empty_publication").map_err(sql_error)?;
                 let metadata = old.as_ref().expect("empty reuse requires previous generation").metadata.clone();
-                transaction.execute("UPDATE mc_sources SET active=1 WHERE id=?1", [metadata.source_id]).map_err(sql_error)?;
+                transaction.execute("UPDATE mc_sources SET active=1 WHERE id=?1 AND active!=1", [metadata.source_id]).map_err(sql_error)?;
                 publish(&transaction, &metadata)?;
                 transaction.commit().map_err(sql_error)?;
                 return Ok(metadata);

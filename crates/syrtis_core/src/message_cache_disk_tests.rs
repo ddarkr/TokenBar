@@ -67,6 +67,58 @@ fn publish(
 }
 
 #[test]
+fn report_fact_identity_checks_frozen_bounds_turns_fallback_and_corruption() {
+    let root = TempDir::new().unwrap();
+    let path = source(root.path(), "session.jsonl");
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    let identity = CacheIdentity::for_client(ClientId::Codex);
+    let first = cache.write_source(
+        identity, &path, SourceFingerprint::from_path(&path).unwrap(),
+        None, None, None, &mut |_| {}, &mut |_, _| Ok(()),
+        |writer| writer.push(&message("first", 10), false, true),
+    ).unwrap();
+    let next = cache.write_source(
+        identity, &path, SourceFingerprint::from_path(&path).unwrap(),
+        None, Some(&first), None, &mut |_| {},
+        &mut |db, next| {
+            assert!(same_report_facts_on(db, first.source_id, first.generation, next.generation)?);
+            let digest: Vec<u8> = db.query_row(
+                "SELECT reference_digest FROM mc_generation_storage WHERE source_id=?1 AND generation=?2",
+                params![first.source_id, first.generation], |row| row.get(0),
+            ).map_err(sql_error)?;
+            db.execute("UPDATE mc_generation_storage SET reference_digest=x'00' WHERE source_id=?1 AND generation=?2",
+                params![first.source_id, first.generation]).map_err(sql_error)?;
+            assert!(same_report_facts_on(db, first.source_id, first.generation, next.generation).is_err());
+            db.execute("UPDATE mc_generation_storage SET reference_digest=?3 WHERE source_id=?1 AND generation=?2",
+                params![first.source_id, first.generation, digest]).map_err(sql_error)?;
+            let fallback: Option<i64> = db.query_row(
+                "SELECT fallback_timestamp FROM mc_generation_storage WHERE source_id=?1 AND generation=?2",
+                params![next.source_id, next.generation], |row| row.get(0),
+            ).map_err(sql_error)?;
+            db.execute("UPDATE mc_generation_storage SET fallback_timestamp=123 WHERE source_id=?1 AND generation=?2",
+                params![next.source_id, next.generation]).map_err(sql_error)?;
+            seal_storage_reference(db, next.source_id, next.generation)?;
+            assert!(!same_report_facts_on(db, first.source_id, first.generation, next.generation)?);
+            db.execute("UPDATE mc_generation_storage SET fallback_timestamp=?3 WHERE source_id=?1 AND generation=?2",
+                params![next.source_id, next.generation, fallback]).map_err(sql_error)?;
+            seal_storage_reference(db, next.source_id, next.generation)?;
+            Ok(())
+        }, |_| Ok(()),
+    ).unwrap();
+    cache.write_source(
+        identity, &path, SourceFingerprint::from_path(&path).unwrap(),
+        None, Some(&next), None, &mut |_| {},
+        &mut |db, changed| {
+            assert!(!same_report_facts_on(db, next.source_id, next.generation, changed.generation)?);
+            Ok(())
+        }, |writer| {
+            writer.insert_codex_turn_id("new-turn")?;
+            writer.push(&message("second", 20), false, false)
+        },
+    ).unwrap();
+}
+
+#[test]
 fn authoritative_empty_publication_reuses_only_validated_empty_history() {
     let root = TempDir::new().unwrap();
     let path = source(root.path(), "session.jsonl");

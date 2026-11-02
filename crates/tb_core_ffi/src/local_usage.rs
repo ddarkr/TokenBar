@@ -495,6 +495,12 @@ pub(crate) fn synchronize(json: &str) -> Result<crate::EncodedLocalPayload, Stri
                 )?;
                 (Arc::new(manifest), snapshot)
             };
+            // Keep the exact snapshot's bounded preparation, but publish the
+            // newly captured manifest so later source changes remain visible.
+            let snapshot = match old {
+                Some(old) if old.source.snapshot == snapshot => old.source.snapshot.clone(),
+                _ => snapshot,
+            };
             #[cfg(test)]
             tests::after_source_sync();
             // Admission must not wait for a concurrent slow known-file

@@ -144,6 +144,7 @@ struct PreparedHistory {
     query: QueryState,
     identity: PreparationIdentity,
     data_version: i64,
+    input_digest: Option<[u8; 32]>,
     retained: bool,
     report_ready: bool,
 }
@@ -263,6 +264,7 @@ impl UsageSnapshot {
                             modified_after: self.modified_after,
                         },
                         data_version: 0,
+                        input_digest: None,
                         retained,
                         report_ready: false,
                     }
@@ -290,7 +292,7 @@ impl UsageSnapshot {
             .take();
         let mut prepared =
             cached.filter(|cached| cached.report_ready && cached.identity.matches(self));
-        if let Some(cached) = &prepared {
+        if let Some(cached) = &mut prepared {
             cached.query.pin(self)?;
             let admission = (|| {
                 Ok::<_, String>((
@@ -302,7 +304,12 @@ impl UsageSnapshot {
                 ))
             })();
             let (identity_available, version) = admission?;
-            if !identity_available || version != cached.data_version {
+            let unchanged = identity_available
+                && (version == cached.data_version
+                    || cached.input_digest == Some(cached.query.report_input_digest(self)?));
+            if unchanged {
+                cached.data_version = version;
+            } else {
                 cached.query.unpin()?;
                 prepared = None;
             }
@@ -311,15 +318,9 @@ impl UsageSnapshot {
             let query = QueryState::open(&self.root)?;
             crate::usage_store::ReportCheckpoint::initialize(query.connection())?;
             query.pin(self)?;
-            // Capture while pinned: external writes invalidate the next
-            // checkout, while this fold keeps its admitted canonical snapshot.
-            let result = (|| {
-                let version = query.data_version()?;
-                query.prepare_trusted_query(self, UsageQuery::compact())?;
-                query.prepare_report_fold(self)?;
-                Ok::<_, String>(version)
-            })();
-            let data_version = result?;
+            let data_version = query.data_version()?;
+            query.prepare_trusted_query(self, UsageQuery::compact())?;
+            query.prepare_report_fold(self)?;
             let identity = PreparationIdentity {
                 root: self.root.clone(),
                 scope: self.scope.clone(),
@@ -330,18 +331,26 @@ impl UsageSnapshot {
                 selection_ignores_filter: self.selection_ignores_filter,
                 modified_after: self.modified_after,
             };
-            let retained = RETAINED_HISTORY_PREPARATIONS
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < MAX_RETAINED_HISTORY_PREPARATIONS).then_some(count + 1)
-                })
-                .is_ok();
-            prepared = Some(PreparedHistory {
+            let retained = cfg!(unix)
+                && RETAINED_HISTORY_PREPARATIONS
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                        (count < MAX_RETAINED_HISTORY_PREPARATIONS).then_some(count + 1)
+                    })
+                    .is_ok();
+            let mut ready = PreparedHistory {
                 query,
                 identity,
                 data_version,
+                input_digest: None,
                 retained,
                 report_ready: true,
-            });
+            };
+            // Disposable queries cannot reuse this witness. The owned guard
+            // releases a reserved slot if hashing fails under the same pin.
+            if ready.retained {
+                ready.input_digest = Some(ready.query.report_input_digest(self)?);
+            }
+            prepared = Some(ready);
         }
         // Immutable rows/membership survive. OpenCode's visitor resets its own
         // arbitration; only checkpoint staging needs a per-report reset here.
@@ -462,6 +471,121 @@ impl QueryState {
         self.db
             .pragma_query_value(None, "data_version", |row| row.get(0))
             .map_err(|error| error.to_string())
+    }
+
+    /// A bounded witness for every canonical input to historical preparation.
+    /// Re-read real bytes after external commits, including losers and aliases;
+    /// unchanged source generations alone cannot establish data integrity.
+    fn report_input_digest(&self, snapshot: &UsageSnapshot) -> Result<[u8; 32], String> {
+        use sha2::{Digest, Sha256};
+        self.admit_payload_reader()?;
+        crate::message_cache::install_logical_views_on(&self.db)?;
+        let mut hash = Sha256::new();
+        hash.update(b"syrtis-prepared-report-inputs-v1");
+        for sql in [
+            "PRAGMA application_id",
+            "PRAGMA user_version",
+            "SELECT name,sql FROM sqlite_master WHERE type IN ('table','view','index','trigger') AND substr(name,1,3) IN ('mc_','sq_','oc_') ORDER BY name",
+            "SELECT * FROM sq_meta ORDER BY key",
+            "SELECT * FROM mc_meta WHERE key='schema_version'",
+            "SELECT * FROM mc_namespaces ORDER BY namespace",
+            "SELECT * FROM oc_meta",
+        ] {
+            self.hash_report_input_rows(&mut hash, sql, [])?;
+        }
+        self.hash_report_input_rows(&mut hash,
+            "SELECT * FROM sq_scope_generations WHERE id=?1", [snapshot.generation])?;
+        self.hash_report_input_rows(&mut hash,
+            "SELECT * FROM sq_indexes WHERE scope_generation=?1", [snapshot.generation])?;
+        self.hash_report_input_rows(&mut hash,
+            "SELECT * FROM sq_decisions WHERE scope_generation IN
+             (SELECT decision_generation FROM sq_indexes WHERE scope_generation=?1) ORDER BY rank",
+            [snapshot.generation])?;
+        let mapped: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='mc_generation_storage' AND type='table')",
+            [], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        let scope: i64 = self.db.query_row(
+            "SELECT id FROM sq_scopes WHERE scope_key=?1 AND current_generation=?2",
+            params![&snapshot.scope, snapshot.generation], |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        // Each arm follows its own primary key. Do not sort all historical
+        // payloads (or materialize their rows) just to verify a warm reader.
+        for (sql, owner) in [
+            ("SELECT kind,lane,source_order,path,cache_source_id,cache_generation,generation,tag,headless,workspace,workspace_label,phase
+              FROM sq_scope_source_current WHERE scope_id=?1 ORDER BY kind,lane,source_order", scope),
+            ("SELECT kind,lane,source_order,path,cache_source_id,cache_generation,generation,tag,headless,workspace,workspace_label,phase
+              FROM sq_scope_source_pins WHERE scope_generation=?1 ORDER BY kind,lane,source_order", snapshot.generation),
+        ] {
+            hash.update(sql.as_bytes());
+            let mut statement = self.db.prepare_cached(sql).map_err(|error| error.to_string())?;
+            let mut sources = statement.query([owner]).map_err(|error| error.to_string())?;
+            while let Some(source) = sources.next().map_err(|error| error.to_string())? {
+                hash_report_input_row(&mut hash, source, None)?;
+                let kind = source.get_ref(0).map_err(|error| error.to_string())?;
+                match kind.as_str().map_err(|error| error.to_string())? {
+                    "cache" | "observed" | "observed-legacy" => {
+                        let id: i64 = source.get(4).map_err(|error| error.to_string())?;
+                        let generation: i64 = source.get(5).map_err(|error| error.to_string())?;
+                        let sql = if mapped {
+                            "SELECT st.row_generation,st.row_count,s.namespace,s.scope,s.path,v.*,st.*
+                             FROM mc_versions v JOIN mc_sources s ON s.id=v.source_id
+                             JOIN mc_generation_storage st ON st.source_id=v.source_id AND st.generation=v.generation
+                             WHERE v.source_id=?1 AND v.generation=?2"
+                        } else {
+                            "SELECT v.generation,9223372036854775807,s.namespace,s.scope,s.path,v.*
+                             FROM mc_versions v JOIN mc_sources s ON s.id=v.source_id
+                             WHERE v.source_id=?1 AND v.generation=?2"
+                        };
+                        let mut header = self.db.prepare_cached(sql).map_err(|error| error.to_string())?;
+                        let mut headers = header.query(params![id,generation]).map_err(|error| error.to_string())?;
+                        let header = headers.next().map_err(|error| error.to_string())?
+                            .ok_or("usage snapshot source generation unavailable or incomplete")?;
+                        hash_report_input_row(&mut hash, header, None)?;
+                        let physical: i64 = header.get(0).map_err(|error| error.to_string())?;
+                        let bound: i64 = header.get(1).map_err(|error| error.to_string())?;
+                        self.hash_report_input_rows(&mut hash,
+                            "SELECT * FROM mc_rows WHERE source_id=?1 AND generation=?2 AND ordinal<?3 ORDER BY ordinal",
+                            params![id,physical,bound])?;
+                        self.hash_report_input_rows(&mut hash,
+                            "SELECT * FROM mc_logical_turn_ids WHERE source_id=?1 AND generation=?2 ORDER BY turn_id",
+                            params![id,generation])?;
+                    }
+                    "opencode-sqlite" | "opencode-json" => {
+                        let generation: i64 = source.get(6).map_err(|error| error.to_string())?;
+                        for sql in [
+                            "SELECT * FROM oc_generations WHERE generation=?1",
+                            "SELECT * FROM oc_messages WHERE source=?1 ORDER BY ordinal",
+                            "SELECT * FROM oc_aliases WHERE source=?1 ORDER BY ordinal,key",
+                        ] {
+                            self.hash_report_input_rows(&mut hash, sql, [generation])?;
+                        }
+                    }
+                    _ => return Err("usage snapshot source kind is unsupported".into()),
+                }
+            }
+        }
+        Ok(hash.finalize().into())
+    }
+
+    fn hash_report_input_rows(
+        &self,
+        hash: &mut sha2::Sha256,
+        sql: &str,
+        values: impl rusqlite::Params,
+    ) -> Result<(), String> {
+        use sha2::Digest;
+        hash.update((sql.len() as u64).to_le_bytes());
+        hash.update(sql.as_bytes());
+        let mut statement = self.db.prepare_cached(sql).map_err(|error| error.to_string())?;
+        let payload = (0..statement.column_count())
+            .find(|&column| statement.column_name(column) == Ok("message"));
+        let mut rows = statement.query(values).map_err(|error| error.to_string())?;
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            hash_report_input_row(hash, row, payload)?;
+        }
+        hash.update([0]);
+        Ok(())
     }
 
     pub(crate) fn open(root: &Path) -> Result<Self, String> {
@@ -614,7 +738,7 @@ impl QueryState {
             CREATE TEMP TABLE sq_rows(id INTEGER PRIMARY KEY,lane TEXT NOT NULL,source_order INTEGER NOT NULL,phase INTEGER NOT NULL,retained INTEGER NOT NULL,global_storage INTEGER NOT NULL,session TEXT NOT NULL,workspace BLOB NOT NULL,dedup TEXT,model TEXT NOT NULL,workspace_label BLOB NOT NULL,timestamp INTEGER NOT NULL,payload BLOB,client TEXT NOT NULL DEFAULT '',provider TEXT NOT NULL DEFAULT '',headless INTEGER NOT NULL DEFAULT 0,payload_digest BLOB,eligible INTEGER NOT NULL DEFAULT 1,cache_source_id INTEGER,cache_generation INTEGER,cache_ordinal INTEGER,cache_format INTEGER);
             CREATE TEMP VIEW sq_payload_rows AS SELECT * FROM sq_rows;
             CREATE INDEX sq_lane_order ON sq_rows(lane,phase,source_order,id);
-            CREATE INDEX sq_session ON sq_rows(lane,session);
+            CREATE INDEX sq_session ON sq_rows(lane,session) WHERE lane='copilot' OR lane='grok' OR lane='trae' OR lane='kiro';
             CREATE TEMP TABLE sq_selected(rank INTEGER PRIMARY KEY,id INTEGER NOT NULL UNIQUE);
             CREATE TEMP TABLE sq_output(rank INTEGER PRIMARY KEY,timestamp INTEGER NOT NULL,payload BLOB NOT NULL);
             CREATE INDEX sq_output_time ON sq_output(timestamp,rank);
@@ -955,30 +1079,35 @@ impl QueryState {
         let base = self.inherited_base_on(db, generation)?;
         let source = base.unwrap_or(generation);
         let sql = if base.is_some() {
-            "SELECT EXISTS(SELECT 1 FROM sq_scopes owner
+            "SELECT s.cache_generation FROM sq_scopes owner
              JOIN sq_scope_source_current s ON s.scope_id=owner.id
              JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation
              WHERE owner.current_generation=?1 AND s.kind='cache' AND s.lane=?2 AND s.source_order=?3
-               AND s.path=?4 AND s.cache_source_id=?5 AND s.cache_generation=?6
-               AND s.phase=?7 AND s.tag=?8 AND s.headless=?9
+               AND s.path=?4 AND s.cache_source_id=?5
+               AND s.phase=?6 AND s.tag=?7 AND s.headless=?8
                AND s.generation IS NULL AND s.workspace IS NULL AND s.workspace_label IS NULL
                AND NOT EXISTS(SELECT 1 FROM sq_scope_source_pins observed
-                   WHERE observed.scope_generation=?10 AND observed.lane=s.lane
-                     AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy')))"
+                   WHERE observed.scope_generation=?9 AND observed.lane=s.lane
+                     AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy'))"
         } else {
-            "SELECT EXISTS(SELECT 1 FROM sq_scope_source_pins s
+            "SELECT s.cache_generation FROM sq_scope_source_pins s
              JOIN mc_versions v ON v.source_id=s.cache_source_id AND v.generation=s.cache_generation
              WHERE s.scope_generation=?1 AND s.kind='cache' AND s.lane=?2 AND s.source_order=?3
-               AND s.path=?4 AND s.cache_source_id=?5 AND s.cache_generation=?6
-               AND s.phase=?7 AND s.tag=?8 AND s.headless=?9
+               AND s.path=?4 AND s.cache_source_id=?5
+               AND s.phase=?6 AND s.tag=?7 AND s.headless=?8
                AND s.generation IS NULL AND s.workspace IS NULL AND s.workspace_label IS NULL
                AND NOT EXISTS(SELECT 1 FROM sq_scope_source_pins observed
-                   WHERE observed.scope_generation=?10 AND observed.lane=s.lane
-                     AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy')))"
+                   WHERE observed.scope_generation=?9 AND observed.lane=s.lane
+                     AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy'))"
         };
-        db.prepare_cached(sql).map_err(|error| error.to_string())?
-         .query_row(params![source,lane,index as i64,path,metadata.source_id,metadata.generation,phase,tag,headless,generation], |row| row.get(0))
-         .map_err(|error| error.to_string())
+        let old: Option<i64> = db.prepare_cached(sql).map_err(|error| error.to_string())?
+            .query_row(params![source,lane,index as i64,path,metadata.source_id,phase,tag,headless,generation], |row| row.get(0))
+            .optional().map_err(|error| error.to_string())?;
+        match old {
+            Some(old) if old == metadata.generation => Ok(true),
+            Some(old) => crate::message_cache::same_report_facts_on(db, metadata.source_id, old, metadata.generation),
+            None => Ok(false),
+        }
     }
 
     fn mark_cache_seen(&self, lane: &str, index: usize) -> Result<(), String> {
@@ -1117,6 +1246,27 @@ impl QueryState {
             return self.mark_cache_seen(lane, index);
         }
         self.promote_inherited_on(db, generation)?;
+        // Targeted staging may have converted a cold descriptor to warm.
+        // If this changed source is cold again, recover the current immutable
+        // descriptor only when its complete semantics and frozen facts match.
+        let previous: Option<i64> = db.prepare_cached(
+            "SELECT s.cache_generation FROM sq_scope_generations staged
+             JOIN sq_scopes owner ON owner.id=staged.scope_id
+             JOIN sq_scope_source_current s ON s.scope_id=owner.id
+             WHERE staged.id=?1 AND s.kind='cache' AND s.lane=?2 AND s.source_order=?3
+               AND s.path=?4 AND s.cache_source_id=?5 AND s.phase=?6 AND s.tag=?7 AND s.headless=?8
+               AND s.generation IS NULL AND s.workspace IS NULL AND s.workspace_label IS NULL
+               AND NOT EXISTS(SELECT 1 FROM sq_scope_source_pins observed
+                   WHERE observed.scope_generation=?1 AND observed.lane=s.lane
+                     AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy'))",
+        ).map_err(|error| error.to_string())?
+         .query_row(params![generation,lane,index as i64,path,metadata.source_id,phase,tag,headless], |row| row.get(0))
+         .optional().map_err(|error| error.to_string())?;
+        let cache_generation = match previous {
+            Some(old) if old != metadata.generation
+                && crate::message_cache::same_report_facts_on(db, metadata.source_id, old, metadata.generation)? => old,
+            _ => metadata.generation,
+        };
         db.prepare_cached(
             "DELETE FROM sq_scope_source_pins WHERE scope_generation=?1 AND kind='cache' AND lane=?2 AND source_order=?3",
         ).map_err(|error| error.to_string())?
@@ -1126,7 +1276,7 @@ impl QueryState {
             "INSERT INTO sq_scope_source_pins(scope_generation,kind,lane,source_order,path,cache_source_id,cache_generation,tag,headless,phase)
              VALUES(?1,'cache',?2,?3,?4,?5,?6,?7,?8,?9)",
         ).map_err(|error| error.to_string())?
-            .execute(params![generation,lane,index as i64,path,metadata.source_id,metadata.generation,tag,headless,phase])
+            .execute(params![generation,lane,index as i64,path,metadata.source_id,cache_generation,tag,headless,phase])
             .map_err(|error| error.to_string())?;
         db.execute("DELETE FROM sq_scope_source_pins WHERE scope_generation=?1 AND kind IN ('observed','observed-legacy') AND lane=?2 AND source_order=?3",params![generation,lane,index as i64]).map_err(|error|error.to_string())?;
         self.mark_cache_seen(lane, index)?;
@@ -1768,7 +1918,7 @@ impl QueryState {
         self.db
             .execute_batch("DELETE FROM sq_rows; DELETE FROM sq_selected; DELETE FROM sq_output;")
             .map_err(|error| error.to_string())?;
-        self.replay_report_other_lanes(snapshot, true)?;
+        self.replay_report_other_lanes(snapshot, true, self.current_replay_scope(snapshot)?)?;
         // The publish scratch holds only Claude/Codex rows, so the grok
         // cohort fixup has no rows to read; eligibility is the same
         // client match the fold applies, minus that no-op fixup.
@@ -1825,18 +1975,9 @@ impl QueryState {
         Ok(())
     }
 
-    /// Arbitration needs metadata only. Trusted reports resolve cached payloads
-    /// under their admitted read pin; detached public visitors still copy bytes.
-    fn replay_report_other_lanes(
-        &self,
-        snapshot: &UsageSnapshot,
-        only_cc: bool,
-    ) -> Result<(), String> {
-        self.check_report_side_complete(snapshot, only_cc)?;
-        // The current-source index follows replay order; retain the union view
-        // whenever this generation also owns pinned descriptors.
-        let current_scope = self
-            .db
+    fn current_replay_scope(&self, snapshot: &UsageSnapshot) -> Result<Option<i64>, String> {
+        // The current registry is complete only without overlapping pins.
+        self.db
             .prepare_cached(
                 "SELECT id FROM sq_scopes WHERE scope_key=?1 AND current_generation=?2
                  AND NOT EXISTS(SELECT 1 FROM sq_scope_source_pins WHERE scope_generation=?2)",
@@ -1846,7 +1987,61 @@ impl QueryState {
                 row.get::<_, i64>(0)
             })
             .optional()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+    }
+
+    /// Arbitration needs metadata only. Trusted reports resolve cached payloads
+    /// under their admitted read pin; detached public visitors still copy bytes.
+    fn replay_report_other_lanes(
+        &self,
+        snapshot: &UsageSnapshot,
+        only_cc: bool,
+        current_scope: Option<i64>,
+    ) -> Result<(), String> {
+        self.check_report_side_complete(snapshot, only_cc)?;
+        if let Some(scope) = current_scope {
+            // A tied descriptor can interleave ordinals in the original union
+            // replay. Keep that path unless each ordering key is unique.
+            let tied: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sq_scope_source_current WHERE scope_id=?1 AND kind IN ('cache','observed','observed-legacy') AND (lane IN ('claude','codex'))=?2 GROUP BY lane,phase,source_order HAVING COUNT(*)>1)",
+                params![scope, only_cc],
+                |row| row.get(0),
+            ).map_err(|error| error.to_string())?;
+            if !tied {
+                let mut sources = self.db.prepare_cached(
+                    "SELECT kind,lane,source_order,cache_source_id,cache_generation FROM sq_scope_source_current WHERE scope_id=?1 AND kind IN ('cache','observed','observed-legacy') AND (lane IN ('claude','codex'))=?2 ORDER BY lane,phase,source_order"
+                ).map_err(|error| error.to_string())?;
+                let mut sources = sources.query(params![scope, only_cc]).map_err(|error| error.to_string())?;
+                let mut boundary = self.db.prepare_cached(
+                    "SELECT MAX(ordinal) FROM (SELECT ordinal FROM mc_logical_rows WHERE source_id=?1 AND generation=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT 512)"
+                ).map_err(|error| error.to_string())?;
+                let mut replay = self.db.prepare_cached(
+                    "INSERT INTO sq_rows(lane,source_order,phase,retained,global_storage,session,workspace,dedup,model,workspace_label,timestamp,payload,payload_digest,client,provider,headless,cache_source_id,cache_generation,cache_ordinal,cache_format)
+                     SELECT s.lane,s.source_order,CASE WHEN r.retained!=0 THEN 2 ELSE s.phase END,r.retained,s.tag,r.session_id,COALESCE(s.workspace,r.workspace),r.dedup_key,r.model_id,COALESCE(s.workspace_label,r.workspace_label),r.timestamp,CASE WHEN ?7 OR ?8 THEN NULL ELSE r.message END,CASE WHEN ?7 OR ?8 THEN NULL ELSE r.digest END,r.client,r.provider_id,s.headless,r.source_id,r.generation,r.ordinal,r.format_version
+                     FROM sq_scope_source_current s CROSS JOIN mc_logical_rows r
+                     WHERE s.scope_id=?1 AND s.kind=?2 AND s.lane=?3 AND s.source_order=?4 AND r.source_id=s.cache_source_id AND r.generation=s.cache_generation AND r.ordinal>=?5 AND r.ordinal<=?6 ORDER BY r.ordinal"
+                ).map_err(|error| error.to_string())?;
+                while let Some(source) = sources.next().map_err(|error| error.to_string())? {
+                    let kind = source.get_ref(0).map_err(|error| error.to_string())?
+                        .as_str().map_err(|error| error.to_string())?;
+                    let lane = source.get_ref(1).map_err(|error| error.to_string())?
+                        .as_str().map_err(|error| error.to_string())?;
+                    let order: i64 = source.get(2).map_err(|error| error.to_string())?;
+                    let id: Option<i64> = source.get(3).map_err(|error| error.to_string())?;
+                    let generation: Option<i64> = source.get(4).map_err(|error| error.to_string())?;
+                    let (Some(id), Some(generation)) = (id, generation) else { continue };
+                    let mut after = i64::MIN;
+                    loop {
+                        let end: Option<i64> = boundary.query_row(params![id, generation, after], |row| row.get(0)).map_err(|error| error.to_string())?;
+                        let Some(end) = end else { break };
+                        replay.execute(params![scope, kind, lane, order, after, end, only_cc, self.canonical_payloads.get()]).map_err(|error| error.to_string())?;
+                        let Some(next) = end.checked_add(1) else { break };
+                        after = next;
+                    }
+                }
+                return Ok(());
+            }
+        }
         macro_rules! replay_sql {
             ($from:literal, $predicate:literal) => {
                 concat!(
@@ -1886,7 +2081,11 @@ impl QueryState {
     /// sources included) without replaying their payloads; the winner-count
     /// match is additional, and a short copy falls back to full preparation,
     /// which errors whole on corruption. SQL only; no history-sized Vec.
-    fn replay_report_winners(&self, snapshot: &UsageSnapshot) -> Result<bool, String> {
+    fn replay_report_winners(
+        &self,
+        snapshot: &UsageSnapshot,
+        current_scope: Option<i64>,
+    ) -> Result<bool, String> {
         self.check_report_side_complete(snapshot, true)?;
         let owner = self.decision_generation(snapshot.generation)?;
         let expected: i64 = self
@@ -1897,9 +2096,49 @@ impl QueryState {
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
-        self.db
-            .execute("INSERT INTO sq_rows(lane,source_order,phase,retained,global_storage,session,workspace,dedup,model,workspace_label,timestamp,payload,payload_digest,client,provider,headless,cache_source_id,cache_generation,cache_ordinal,cache_format) SELECT s.lane,s.source_order,CASE WHEN r.retained!=0 THEN 2 ELSE s.phase END,r.retained,s.tag,r.session_id,COALESCE(s.workspace,r.workspace),r.dedup_key,r.model_id,COALESCE(s.workspace_label,r.workspace_label),r.timestamp,CASE WHEN ?3 THEN NULL ELSE r.message END,CASE WHEN ?3 THEN NULL ELSE r.digest END,r.client,r.provider_id,s.headless,r.source_id,r.generation,r.ordinal,r.format_version FROM sq_decisions d JOIN mc_logical_rows r ON r.source_id=d.cache_source_id AND r.generation=d.cache_generation AND r.ordinal=d.cache_ordinal JOIN sq_scope_sources s ON s.scope_generation=?2 AND s.kind IN ('cache','observed','observed-legacy') AND s.lane=d.lane AND s.cache_source_id=r.source_id AND s.cache_generation=r.generation WHERE d.scope_generation=?1 AND d.lane IN ('claude','codex') AND d.oc_source IS NULL ORDER BY d.rank", params![owner, snapshot.generation, self.canonical_payloads.get()])
-            .map_err(|error| error.to_string())?;
+        macro_rules! replay_sql {
+            ($source:literal, $scope:literal, $range:literal) => {
+                concat!(
+                    "INSERT INTO sq_rows(lane,source_order,phase,retained,global_storage,session,workspace,dedup,model,workspace_label,timestamp,payload,payload_digest,client,provider,headless,cache_source_id,cache_generation,cache_ordinal,cache_format)
+                     SELECT s.lane,s.source_order,CASE WHEN r.retained!=0 THEN 2 ELSE s.phase END,r.retained,s.tag,r.session_id,COALESCE(s.workspace,r.workspace),r.dedup_key,r.model_id,COALESCE(s.workspace_label,r.workspace_label),r.timestamp,CASE WHEN ?3 THEN NULL ELSE r.message END,CASE WHEN ?3 THEN NULL ELSE r.digest END,r.client,r.provider_id,s.headless,r.source_id,r.generation,r.ordinal,r.format_version
+                     FROM sq_decisions d CROSS JOIN mc_logical_rows r
+                       ON r.source_id=d.cache_source_id AND r.generation=d.cache_generation AND r.ordinal=d.cache_ordinal
+                     CROSS JOIN ",
+                    $source,
+                    " s ON ",
+                    $scope,
+                    " AND s.kind IN ('cache','observed','observed-legacy') AND s.lane=d.lane
+                       AND s.cache_source_id=r.source_id AND s.cache_generation=r.generation
+                     WHERE d.scope_generation=?1 AND d.lane IN ('claude','codex') AND d.oc_source IS NULL",
+                    $range,
+                    " ORDER BY d.rank"
+                )
+            };
+        }
+        if let Some(scope) = current_scope {
+            let mut boundary = self.db.prepare_cached(
+                "SELECT MAX(rank) FROM (SELECT rank FROM sq_decisions WHERE scope_generation=?1 AND lane IN ('claude','codex') AND oc_source IS NULL AND rank>=?2 ORDER BY rank LIMIT 512)"
+            ).map_err(|error| error.to_string())?;
+            let mut replay = self.db.prepare_cached(replay_sql!(
+                "sq_scope_source_current",
+                "s.scope_id=?2",
+                " AND d.rank>=?4 AND d.rank<=?5"
+            )).map_err(|error| error.to_string())?;
+            let mut after = i64::MIN;
+            loop {
+                let end: Option<i64> = boundary.query_row(params![owner, after], |row| row.get(0)).map_err(|error| error.to_string())?;
+                let Some(end) = end else { break };
+                replay.execute(params![owner, scope, self.canonical_payloads.get(), after, end]).map_err(|error| error.to_string())?;
+                let Some(next) = end.checked_add(1) else { break };
+                after = next;
+            }
+        } else {
+            // Materialize the source union once, never once per rank batch.
+            self.db.execute(
+                replay_sql!("sq_scope_sources", "s.scope_generation=?2", ""),
+                params![owner, snapshot.generation, self.canonical_payloads.get()],
+            ).map_err(|error| error.to_string())?;
+        }
         let copied: i64 = self
             .db
             .query_row(
@@ -2031,8 +2270,9 @@ impl QueryState {
                         "DELETE FROM sq_rows; DELETE FROM sq_selected; DELETE FROM sq_output;",
                     )
                     .map_err(|error| error.to_string())?;
-                self.replay_report_other_lanes(snapshot, false)?;
-                if !self.replay_report_winners(snapshot)? {
+                let current_scope = self.current_replay_scope(snapshot)?;
+                self.replay_report_other_lanes(snapshot, false, current_scope)?;
+                if !self.replay_report_winners(snapshot, current_scope)? {
                     self.report_reused.set(false);
                     return self.prepare_snapshot(snapshot, query.hydrate_opencode_aliases);
                 }
@@ -3743,13 +3983,42 @@ fn decode_staged_message(row: &rusqlite::Row<'_>) -> Result<UnifiedMessage, Stri
     Ok(message)
 }
 
+fn hash_report_input_row(
+    hash: &mut sha2::Sha256,
+    row: &rusqlite::Row<'_>,
+    payload: Option<usize>,
+) -> Result<(), String> {
+    use rusqlite::types::ValueRef;
+    use sha2::Digest;
+    hash.update([1]);
+    let columns = row.as_ref().column_count();
+    hash.update((columns as u64).to_le_bytes());
+    for column in 0..columns {
+        // Borrow each SQLite value once. Unlike durable membership hashes,
+        // this private witness distinguishes TEXT from equal BLOB bytes.
+        let value = row.get_ref(column).map_err(|error| error.to_string())?;
+        if payload == Some(column) && !matches!(value, ValueRef::Blob(_)) {
+            return Err("usage snapshot payload has an invalid type".into());
+        }
+        match value {
+            ValueRef::Text(bytes) => {
+                hash.update([4]);
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+            value => hash_membership_value(hash, value),
+        }
+    }
+    Ok(())
+}
+
 fn hash_membership_row(
     hash: &mut sha2::Sha256,
     row: &rusqlite::Row<'_>,
     columns: usize,
 ) -> Result<(), String> {
     for column in 0..columns {
-        hash_membership_value(hash, row, column)?;
+        hash_membership_value(hash, row.get_ref(column).map_err(|error| error.to_string())?);
     }
     Ok(())
 }
@@ -3768,6 +4037,17 @@ impl QueryState {
              CREATE TEMP TABLE sq_fold_membership(position INTEGER PRIMARY KEY,membership BLOB NOT NULL);",
         ).map_err(|error| error.to_string())?;
         crate::for_each_usage_lane(SelectionMode::Report, &mut |lane, _, simple, guarded| {
+            // Replay preselects only C/C. Every other lane appends its winners
+            // at new ranks, so their fold can stream without another sort.
+            let after = if reused && !matches!(lane, "claude" | "codex") {
+                Some(self.db.query_row(
+                    "SELECT COALESCE(MAX(rank),0) FROM sq_selected",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                ).map_err(|error| error.to_string())?)
+            } else {
+                None
+            };
             if !reused || !matches!(lane, "claude" | "codex") {
                 // Only the replayed simple lanes have both ordered IDs and
                 // no cross-row authority gate.
@@ -3781,16 +4061,23 @@ impl QueryState {
             }
             // INTEGER PRIMARY KEY assigns the next position in selected-rank
             // order, without a second ROW_NUMBER window and its TEMP stream.
-            self.db
-                .execute(
+            let result = match after {
+                Some(after) => self.db.execute(
                     "INSERT INTO sq_fold_rows(id,lane,simple,guarded)
-                 SELECT r.id,?1,?2,?3
-                 FROM sq_rows r JOIN sq_selected s ON s.id=r.id
-                 WHERE r.lane=?1 ORDER BY s.rank",
+                     SELECT r.id,?1,?2,?3
+                     FROM sq_selected s CROSS JOIN sq_rows r
+                     WHERE s.rank>?4 AND r.id=s.id AND r.lane=?1 ORDER BY s.rank",
+                    params![lane, simple, guarded, after],
+                ),
+                None => self.db.execute(
+                    "INSERT INTO sq_fold_rows(id,lane,simple,guarded)
+                     SELECT r.id,?1,?2,?3
+                     FROM sq_rows r JOIN sq_selected s ON s.id=r.id
+                     WHERE r.lane=?1 ORDER BY s.rank",
                     params![lane, simple, guarded],
-                )
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+                ),
+            };
+            result.map(|_| ()).map_err(|error| error.to_string())
         })?;
         let stride = self.report_checkpoint_stride()?;
         let mut prior_boundaries = std::collections::BTreeSet::<i64>::new();
@@ -3859,7 +4146,10 @@ impl QueryState {
             // Position and derived overrides, but not a source generation:
             // identical prefixes remain reusable after immutable append.
             for column in 3..12 {
-                hash_membership_value(&mut hash, row, column)?;
+                hash_membership_value(
+                    &mut hash,
+                    row.get_ref(column).map_err(|error| error.to_string())?,
+                );
             }
             last = position;
             if position % stride == 0 || prior_boundaries.contains(&position) {
@@ -3927,12 +4217,11 @@ impl QueryState {
 
 fn hash_membership_value(
     hash: &mut sha2::Sha256,
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> Result<(), String> {
+    value: rusqlite::types::ValueRef<'_>,
+) {
     use rusqlite::types::ValueRef;
     use sha2::Digest;
-    match row.get_ref(column).map_err(|error| error.to_string())? {
+    match value {
         ValueRef::Null => hash.update([0]),
         ValueRef::Integer(value) => {
             hash.update([1]);
@@ -3948,7 +4237,6 @@ fn hash_membership_value(
             hash.update(bytes);
         }
     }
-    Ok(())
 }
 
 /// Report-only timestamp state; explicit public sessionize collectors remain
