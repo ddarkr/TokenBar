@@ -1502,17 +1502,15 @@ pub(crate) fn synchronize_opencode_sources(
 }
 /// Carry durable-known OpenCode identities the live scan no longer lists.
 /// Stored (path, kind) identities absent from both discovered lists keep
-/// their canonical generation referenced by the new scope. Archive orders
-/// allocate after all live stages as current per-kind SQL max+1 (one query,
-/// no per-row computation), so carried rows never collide with the live
-/// SQLite PK space and live precedence holds. No cross-identity import: only
-/// exact stored identities admitted by the captured scan carry.
+/// their canonical generation referenced by the new scope. The query owner
+/// supplies the next live order for each kind, including inherited descriptors.
+/// No cross-identity import: only exact identities admitted by the scan carry.
 pub(crate) fn carry_absent_opencode_sources(
     scan: &crate::scanner::ScanResult,
     db_paths: &[PathBuf],
     json_paths: &[PathBuf],
     cache_root: &Path,
-    scope_generation: i64,
+    next_orders: (usize, usize),
     register: &mut impl FnMut(&Connection, &Path, bool, usize, i64) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::collections::HashSet;
@@ -1559,11 +1557,7 @@ pub(crate) fn carry_absent_opencode_sources(
         admitted.push((decoded, kind, generation));
     }
     admitted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    // One max+1 lookup per kind against the staged scope rows registered so
-    // far (live first, carried after): no per-row computation, no PK
-    // collision with live DB orders.
-    let mut sqlite_next = staged_opencode_next(&conn, scope_generation, true)?;
-    let mut json_next = staged_opencode_next(&conn, scope_generation, false)?;
+    let (mut sqlite_next, mut json_next) = next_orders;
     for (decoded, kind, generation) in admitted {
         let order = if kind {
             let order = sqlite_next;
@@ -1579,35 +1573,6 @@ pub(crate) fn carry_absent_opencode_sources(
     Ok(())
 }
 
-fn staged_opencode_next(
-    conn: &Connection,
-    scope_generation: i64,
-    sqlite: bool,
-) -> Result<usize, String> {
-    // Another collector may stage a newer scope on a different connection.
-    // Orders belong to this caller's generation, never the global maximum.
-    let max: Option<i64> = sql(conn
-        .query_row(
-            "SELECT MAX(source_order) FROM sq_scope_sources WHERE kind=?1 AND scope_generation=?2",
-            params![
-                if sqlite {
-                    "opencode-sqlite"
-                } else {
-                    "opencode-json"
-                },
-                scope_generation
-            ],
-            |row| row.get(0),
-        )
-        .optional())?
-    .flatten();
-    usize::try_from(
-        max.unwrap_or(-1)
-            .checked_add(1)
-            .ok_or("OpenCode source order overflow")?,
-    )
-    .map_err(|_| "OpenCode source order is invalid".into())
-}
 
 /// Admit immutable staged generations, not their now-mutable native sources.
 /// Each source was verified at ingestion; later writes belong to a later scope.
@@ -3955,6 +3920,7 @@ mod tests {
 
     #[test]
     fn carried_absent_db_orders_follow_live_without_collision() {
+        use crate::store_query::{QueryState, SelectionMode, UsageQuery};
         // Mixed live+deleted DBs preserve all prior contributions: the
         // deleted DB's canonical generation re-registers after the live
         // orders, never at order 0 (SQLite PK collision).
@@ -3976,68 +3942,69 @@ mod tests {
         );
         drop(live_source);
         drop(gone_source);
-        let store = open_database(&cache).unwrap();
-        // Staged-scope shape the real register_opencode writes: one lane,
-        // per-kind source_order.
-        store.execute_batch("CREATE TABLE sq_scope_generations(id INTEGER PRIMARY KEY,complete INTEGER NOT NULL);
-            CREATE TABLE sq_scope_sources(scope_generation INTEGER NOT NULL,kind TEXT NOT NULL,lane TEXT NOT NULL DEFAULT 'opencode',source_order INTEGER NOT NULL,path BLOB NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(scope_generation,kind,lane,source_order));
-            INSERT INTO sq_scope_generations VALUES(1,0);").unwrap();
-        let scope = std::cell::Cell::new(1);
-        let mut register =
-            |conn: &Connection, path: &Path, sqlite: bool, order: usize, generation: i64| {
-                sql(conn.execute(
-                    "INSERT INTO sq_scope_sources VALUES(?1,?2,'opencode',?3,?4,?5)",
-                    params![
-                        scope.get(),
-                        if sqlite {
-                            "opencode-sqlite"
-                        } else {
-                            "opencode-json"
-                        },
-                        order as i64,
-                        source_key(path)?,
-                        generation
-                    ],
-                ))?;
-                Ok(())
-            };
+        let context = crate::ResolvedLocalSourceContext::capture(
+            Some(root.path().to_path_buf()), false, crate::scanner::ScannerSettings::default(),
+        ).unwrap();
+        let clients = vec!["opencode".into()];
+        crate::message_cache::SourceMessageCache::open_from_root(Some(&cache))
+            .ensure_open().unwrap();
+        let publisher = QueryState::open(&cache).unwrap();
+        let mut current = publisher.begin_scope(
+            &cache, &context, &clients, None, SelectionMode::LocalClients,
+        ).unwrap();
         synchronize_opencode_sources(
-            &[live_path.clone(), gone_path.clone()],
-            &[],
-            &cache,
-            &mut register,
-        )
-        .unwrap();
-        // Second scope: gone.db deleted; live.db stays.
+            &[live_path.clone(), gone_path.clone()], &[], &cache,
+            &mut |db, path, sqlite, order, generation| {
+                publisher.register_opencode(db, path, sqlite, order, generation)
+            },
+        ).unwrap();
+        publisher.publish(&mut current).unwrap();
         std::fs::remove_file(&gone_path).unwrap();
-        store
-            .execute("INSERT INTO sq_scope_generations VALUES(2,0)", [])
-            .unwrap();
-        scope.set(2);
-        synchronize_opencode_sources(std::slice::from_ref(&live_path), &[], &cache, &mut register)
-            .unwrap();
         let scan = crate::scanner::ScanResult {
             durable_opencode_data_dir: Some(root.path().to_path_buf()),
             ..Default::default()
         };
-        carry_absent_opencode_sources(&scan, &[live_path], &[], &cache, 2, &mut register).unwrap();
-        let orders: Vec<i64> = store
-            .prepare("SELECT source_order FROM sq_scope_sources WHERE scope_generation=2 AND kind='opencode-sqlite' ORDER BY source_order")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(orders, vec![0, 1]);
-        // Both contributions survive: live 10 + carried 20.
-        let total: i64 = store
-            .prepare("SELECT m.message FROM sq_scope_sources q JOIN oc_messages m ON m.source=q.generation WHERE q.scope_generation=2")
-            .unwrap()
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .unwrap()
-            .map(|row| decode::<UnifiedMessage>(&row.unwrap()).unwrap().tokens.input)
-            .sum();
-        assert_eq!(total, 30);
+        let store = open_database(&cache).unwrap();
+        for (cycle, has_live) in [true, true, false, false].into_iter().enumerate() {
+            if !has_live && live_path.exists() {
+                std::fs::remove_file(&live_path).unwrap();
+            }
+            let publisher = QueryState::open(&cache).unwrap();
+            let mut next = publisher.begin_scope(
+                &cache, &context, &clients, None, SelectionMode::LocalClients,
+            ).unwrap();
+            if cycle % 2 == 1 {
+                store.execute_batch(&format!(
+                    "CREATE TRIGGER reject_archive_copy BEFORE INSERT ON sq_scope_source_pins
+                     WHEN NEW.scope_generation={} BEGIN SELECT RAISE(ABORT,'archive copy'); END;",
+                    next.generation,
+                )).unwrap();
+            }
+            publisher.seed_scope_sources().unwrap();
+            let live = if has_live { std::slice::from_ref(&live_path) } else { &[] };
+            let mut register = |db: &Connection, path: &Path, sqlite, order, generation| {
+                publisher.register_opencode(db, path, sqlite, order, generation)
+            };
+            synchronize_opencode_sources(live, &[], &cache, &mut register).unwrap();
+            let orders = (
+                publisher.next_source_order("opencode", Some("opencode-sqlite")).unwrap(),
+                publisher.next_source_order("opencode", Some("opencode-json")).unwrap(),
+            );
+            carry_absent_opencode_sources(&scan, live, &[], &cache, orders, &mut register).unwrap();
+            publisher.publish(&mut next).unwrap();
+            let mut inputs = Vec::new();
+            crate::visit_local_usage_snapshot(
+                &next, UsageQuery::compact(), &|_| true,
+                &mut |message| inputs.push(message.tokens.input),
+            ).unwrap();
+            inputs.sort_unstable();
+            assert_eq!(inputs, vec![10, 20]);
+            if cycle % 2 == 1 {
+                assert_eq!(next.generation, current.generation);
+                store.execute_batch("DROP TRIGGER reject_archive_copy").unwrap();
+            }
+            current = next;
+        }
     }
     #[test]
     fn carried_missing_update_delete_empty_keep_alias_and_multiplicity_across_batch_boundary() {

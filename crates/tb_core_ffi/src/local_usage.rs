@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use syrtis_core::{LocalUsageSelection, LocalUsageSnapshot};
+use syrtis_core::{LocalSourceWatchPolicy, LocalUsageSelection, LocalUsageSnapshot};
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_SCOPES: usize = 64;
@@ -640,7 +640,12 @@ fn encode_sync(
             watch_manifest.policy_scopes.push(WatchPolicyScope {
                 path_url: file_url(&policy.path)?,
                 is_directory: policy.is_directory,
-                policy: policy.jsonl_only.then_some("jsonlOnly"),
+                policy: match policy.policy {
+                    LocalSourceWatchPolicy::Unrestricted => None,
+                    LocalSourceWatchPolicy::JsonlOnly => Some("jsonlOnly"),
+                    LocalSourceWatchPolicy::SqliteInput => Some("sqliteInput"),
+                    LocalSourceWatchPolicy::SqliteSharedMemory => Some("sqliteSharedMemory"),
+                },
             });
         }
         for path in scope.source.manifest.ignored_paths() {

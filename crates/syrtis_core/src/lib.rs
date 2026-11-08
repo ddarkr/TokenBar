@@ -52,7 +52,7 @@ pub use source_context::{
 };
 pub use source_watch::{
     capture_local_source_watch_manifest, LocalSourceOwnedWriteRule, LocalSourceVerification,
-    LocalSourceWatchManifest, LocalSourceWatchPolicyScope, LocalSourceWatchRoot,
+    LocalSourceWatchManifest, LocalSourceWatchPolicy, LocalSourceWatchPolicyScope, LocalSourceWatchRoot,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2890,7 +2890,7 @@ pub fn synchronize_local_usage_with_manifest(
         options.modified_after,
         selection,
         false,
-        Some(scan),
+        Some((scan, &manifest)),
     )?;
     Ok((manifest, snapshot))
 }
@@ -2909,10 +2909,10 @@ fn local_usage_clients(
     })
 }
 
-/// Recollect verified changes to existing Claude, Codex and Pi-family
-/// (Pi/Kimchi/Senpi/OMP) primary files while carrying the previous scope's
-/// immutable source descriptors. The caller must verify captured identities
-/// and parser dependencies and retain periodic authoritative discovery.
+/// Recollect verified changes to supported primary files and SQLite databases
+/// while carrying the previous scope's immutable source descriptors. The caller
+/// must verify captured identities and parser dependencies and retain periodic
+/// authoritative discovery.
 /// Unsupported plans return `None`; actual read/publication failures return
 /// errors and leave the previous completed scope available.
 pub fn try_synchronize_local_usage_sources(
@@ -2953,16 +2953,16 @@ pub fn try_synchronize_local_usage_sources(
     // A plan covers existing regular primary files only. Missing/replaced
     // paths and parser dependency changes take the authoritative path.
     for path in changed_paths {
-        if !std::fs::metadata(path)
-            .map_err(|error| error.to_string())?
-            .is_file()
-        {
-            return Ok(None);
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
         }
     }
     let mut snapshot =
         query.begin_scope(context.usage_dir(), context, &clients, None, selection)?;
-    if !query.copy_scope_sources(previous, &snapshot)? {
+    if !query.inherit_scope_sources(previous, &snapshot, &sources)? {
         return Ok(None);
     }
     let mut cache = message_cache::SourceMessageCache::open_from_root(Some(context.usage_dir()));
@@ -2993,7 +2993,52 @@ pub fn try_synchronize_local_usage_sources(
                     source.tag,
                 )?
             }
-            _ => unreachable!("incremental plan only admits Claude, Codex, Pi-family"),
+            ClientId::Hermes | ClientId::Zed | ClientId::MiMoCode | ClientId::AntigravityCli => {
+                let identity = message_cache::CacheIdentity::for_client(source.client);
+                let lane = source.client.as_str();
+                let before = message_cache::SourceFingerprint::from_sqlite_path(path);
+                let allow_empty = matches!(source.client, ClientId::Hermes | ClientId::Zed);
+                let hit = store_query::cache_hit(&cache, identity, path, before.as_ref(), allow_empty)?;
+                if let Some(metadata) = hit {
+                    store_query::stage_cached(
+                        &query, &cache, identity, path, &metadata, lane, source.index, 0,
+                        source.tag, false,
+                    )?;
+                } else {
+                    let phase = i32::from(source.client == ClientId::MiMoCode
+                        && selection == LocalUsageSelection::Report);
+                    match source.client {
+                        ClientId::Hermes | ClientId::MiMoCode => {
+                            store_query::stage_streamed_source(
+                                &query, &mut cache, identity, path, before,
+                                message_cache::SourceFingerprint::from_sqlite_path,
+                                |sink| match source.client {
+                                    ClientId::Hermes => sessions::hermes::visit_hermes_sqlite(path, sink),
+                                    ClientId::MiMoCode => sessions::micode::visit_micode_sqlite(path, sink),
+                                    _ => unreachable!(),
+                                },
+                                lane, source.index, phase, source.tag,
+                            )?;
+                        }
+                        ClientId::Zed | ClientId::AntigravityCli => {
+                            let messages = sessions::utils::source_read_scope(path, || match source.client {
+                                ClientId::Zed => sessions::zed::parse_zed_sqlite(path),
+                                ClientId::AntigravityCli => sessions::antigravity_cli::parse_antigravity_cli_file(path),
+                                _ => unreachable!(),
+                            })?;
+                            if message_cache::SourceFingerprint::from_sqlite_path(path) != before {
+                                return Err(format!("{lane} source changed during ingestion; previous generation retained"));
+                            }
+                            store_query::stage_source(
+                                &query, &mut cache, identity, path, before, messages, lane,
+                                source.index, phase, source.tag, false,
+                            )?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            _ => unreachable!("incremental plan admits supported primary sources only"),
         }
     }
     cache.check()?;
@@ -3082,16 +3127,22 @@ fn ingest_local_usage_with_scan(
     modified_after: Option<u64>,
     mode: LocalUsageSelection,
     prepare: bool,
-    scan: Option<scanner::ScanResult>,
+    scan: Option<(scanner::ScanResult, &LocalSourceWatchManifest)>,
 ) -> Result<(LocalUsageSnapshot, store_query::QueryState), String> {
     use message_cache::{CacheIdentity, SourceFingerprint};
     use store_query::{ingest_sources, stage_claude, stage_codex, QueryState, SelectionMode};
     let home_dir = source_context.home_dir();
     let _storage_management = disk_usage::ingestion_guard(source_context.usage_dir())?;
     let local_clients = mode == SelectionMode::LocalClients;
-    let scan_result = match scan {
-        Some(scan) => finish_usage_scan(source_context, clients, modified_after, mode, scan)?,
-        None => scan_usage_sources(source_context, clients, modified_after, mode)?,
+    let (scan_result, captured) = match scan {
+        Some((scan, manifest)) => (
+            finish_usage_scan(source_context, clients, modified_after, mode, scan)?,
+            Some(manifest),
+        ),
+        None => (
+            scan_usage_sources(source_context, clients, modified_after, mode)?,
+            None,
+        ),
     };
     let headless_roots = scanner::headless_roots_with_source_context(source_context)
         .map_err(|error| error.to_string())?;
@@ -3103,7 +3154,7 @@ fn ingest_local_usage_with_scan(
     cache.ensure_open()?;
     let query = QueryState::open(&root)?;
     let mut snapshot = query.begin_scope(&root, source_context, clients, modified_after, mode)?;
-    query.seed_cache_descriptors()?;
+    query.seed_scope_sources()?;
     let include_all = clients.is_empty();
     let include_synthetic = include_all || clients.iter().any(|client| client == "synthetic");
     usage_store::synchronize_opencode_sources(
@@ -3259,6 +3310,7 @@ fn ingest_local_usage_with_scan(
     for client in [ClientId::Pi, ClientId::Kimchi, ClientId::Senpi, ClientId::Omp] {
         store_query::ingest_pi_sources(
             &query, &mut cache, CacheIdentity::for_client(client), scan_result.get(client), mode,
+            captured,
         )?;
     }
     ingest!(
@@ -3529,17 +3581,19 @@ fn ingest_local_usage_with_scan(
             false,
         )?;
     }
-    // Durable-known identities the scanner no longer discovers keep their
-    // canonical generations referenced by the new scope — AFTER every live
-    // source stage, so archive orders allocate as per-lane SQL max+1 and can
-    // never collide with live orders or evict a live cohort. Account/root /
-    // client filtering happens in fold queries, not by dropping identities.
+    // Recover durable identities after every live stage. The query owner
+    // allocates orders from visited sources, including inherited descriptors,
+    // so old unvisited archives neither collide with live rows nor shift them.
+    // Account/root/client filtering happens in folds, not by dropping identities.
     usage_store::carry_absent_opencode_sources(
         &scan_result,
         &scan_result.opencode_dbs,
         scan_result.get(ClientId::OpenCode),
         &root,
-        snapshot.generation,
+        (
+            query.next_source_order("opencode", Some("opencode-sqlite"))?,
+            query.next_source_order("opencode", Some("opencode-json"))?,
+        ),
         &mut |db, path, sqlite, index, generation| {
             query.register_opencode(db, path, sqlite, index, generation)
         },
@@ -5339,6 +5393,11 @@ mod tests {
         GroupBy, LocalParseOptions, ModelAliasMap, OpenCodeSelection, OpenCodeSourceIdentity,
         ReportOptions, ResolvedLocalSourceContext, TokenBreakdown, UnifiedMessage,
         RETAIN_OBSERVED_MESSAGES_CALLS, UNKNOWN_WORKSPACE_LABEL,
+    };
+    use super::{
+        synchronize_local_usage, try_synchronize_local_usage_sources,
+        visit_local_usage_snapshot, LocalUsageQuery, LocalUsageSelection, RemoteSourceContextV1,
+        RemoteSourceScopeTokenV1,
     };
     use bincode::Options;
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9338,6 +9397,157 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn targeted_sqlite_sync_matches_full_for_heartbeat_and_retained_usage() {
+        for mode in [LocalUsageSelection::Report, LocalUsageSelection::LocalClients] {
+            let root = tempfile::TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let db_path = home.join(".hermes/state.db");
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let db = create_hermes_sqlite_db(&db_path);
+            db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE heartbeat(value INTEGER); INSERT INTO heartbeat VALUES(0);").unwrap();
+            insert_hermes_session(&db, "first", "claude-sonnet-4", 3, 100, 25, 0.03);
+            let codex = home.join(".codex/sessions/turn.jsonl");
+            std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+            std::fs::write(&codex, concat!(
+                "{\"timestamp\":\"2026-01-01T00:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.2\"}}\n",
+                "{\"timestamp\":\"2026-01-01T00:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"hello\"}}\n",
+                "{\"timestamp\":\"2026-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":2,\"output_tokens\":3},\"last_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":2,\"output_tokens\":3}}}}\n"
+            )).unwrap();
+            let contexts = ["target", "full"].map(|name| {
+                let config = root.path().join("config");
+                let data = root.path().join("data");
+                let cache = root.path().join(name);
+                let settings = scanner::ScannerSettings::default();
+                let fingerprint = RemoteSourceContextV1::preview_fingerprint(
+                    &home, &config, &data, &cache, &settings,
+                ).unwrap();
+                RemoteSourceContextV1::new(
+                    &home, config, data, cache, settings,
+                    RemoteSourceScopeTokenV1::new(fingerprint, 1),
+                ).unwrap().local().clone()
+            });
+            let options = LocalParseOptions {
+                clients: Some(vec!["hermes".into(), "codex".into()]),
+                ..Default::default()
+            };
+            let mut snapshots = contexts.each_ref().map(|context|
+                synchronize_local_usage(context, options.clone(), mode).unwrap()
+            );
+            for step in 0..3 {
+                let previous = snapshots.clone();
+                match step {
+                    0 => { db.execute("UPDATE heartbeat SET value=1", []).unwrap(); }
+                    1 => { insert_hermes_session(&db, "second", "claude-sonnet-4", 2, 40, 10, 0.01); }
+                    _ => { db.execute("DELETE FROM sessions WHERE id='first'", []).unwrap(); }
+                }
+                snapshots[0] = try_synchronize_local_usage_sources(
+                    &contexts[0], options.clone(), mode, &snapshots[0], std::slice::from_ref(&db_path),
+                ).unwrap().expect("existing Hermes descriptor must be eligible");
+                snapshots[1] = synchronize_local_usage(&contexts[1], options.clone(), mode).unwrap();
+                let rows = snapshots.each_ref().map(|snapshot| {
+                    let mut rows = Vec::new();
+                    visit_local_usage_snapshot(snapshot, LocalUsageQuery::default(), &|_| true, &mut |row| rows.push(row.clone())).unwrap();
+                    rows
+                });
+                assert_eq!(bincode::serialize(&rows[0]).unwrap(), bincode::serialize(&rows[1]).unwrap());
+                assert!(rows[0].iter().any(|row| row.message_count == 3));
+                assert!(rows[0].iter().any(|row| row.is_turn_start));
+                if step > 0 {
+                    assert!(rows[0].iter().any(|row| row.tokens.input == 40));
+                }
+                if step == 0 {
+                    assert!(snapshots[0] == previous[0], "heartbeat must preserve targeted snapshot");
+                    assert!(snapshots[1] == previous[1], "heartbeat must preserve full snapshot");
+                } else if step == 1 {
+                    assert!(snapshots[0] != previous[0], "new usage must publish a new snapshot");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn targeted_other_sqlite_lanes_match_full_replay() {
+        for client in ["zed", "micode", "antigravity-cli"] {
+            for mode in [LocalUsageSelection::Report, LocalUsageSelection::LocalClients] {
+                let root = tempfile::TempDir::new().unwrap();
+                let home = root.path().join("home");
+                let sources = home.join("sources");
+                std::fs::create_dir_all(&sources).unwrap();
+                let db_path = sources.join(if client == "zed" { "threads.db" } else { "source.db" });
+                let db = match client {
+                    "zed" => {
+                        let db = create_zed_sqlite_db(&db_path);
+                        insert_zed_thread(&db, "first", "claude-sonnet-4-5");
+                        db
+                    }
+                    "micode" => {
+                        let db = rusqlite::Connection::open(&db_path).unwrap();
+                        db.execute_batch("CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL);").unwrap();
+                        db.execute("INSERT INTO message VALUES('first','session',?1)", [r#"{"role":"assistant","modelID":"mimo-v2.5-pro","providerID":"mimo","tokens":{"input":100,"output":50},"time":{"created":1700000000000.0}}"#]).unwrap();
+                        db
+                    }
+                    _ => write_antigravity_cli_db_with(&sources, "source", "first", true),
+                };
+                db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE heartbeat(value INTEGER); INSERT INTO heartbeat VALUES(0);").unwrap();
+                let mut settings = scanner::ScannerSettings::default();
+                settings.extra_scan_paths.insert(client.into(), vec![sources.clone()]);
+                let contexts = ["target", "full"].map(|name| {
+                    let config = root.path().join("config");
+                    let data = root.path().join("data");
+                    let cache = root.path().join(name);
+                    let fingerprint = RemoteSourceContextV1::preview_fingerprint(
+                        &home, &config, &data, &cache, &settings,
+                    ).unwrap();
+                    RemoteSourceContextV1::new(
+                        &home, config, data, cache, settings.clone(),
+                        RemoteSourceScopeTokenV1::new(fingerprint, 1),
+                    ).unwrap().local().clone()
+                });
+                let options = LocalParseOptions {
+                    clients: Some(vec![client.into()]),
+                    ..Default::default()
+                };
+                let mut snapshots = contexts.each_ref().map(|context|
+                    synchronize_local_usage(context, options.clone(), mode).unwrap()
+                );
+                for step in 0..2 {
+                    if step == 0 {
+                        db.execute("UPDATE heartbeat SET value=1", []).unwrap();
+                    } else {
+                        match client {
+                            "zed" => insert_zed_thread(&db, "second", "claude-sonnet-4-5"),
+                            "micode" => {
+                                db.execute("INSERT INTO message VALUES('second','session',?1)", [r#"{"role":"assistant","modelID":"mimo-v2.5-pro","providerID":"mimo","tokens":{"input":200,"output":50},"time":{"created":1700000001000.0}}"#]).unwrap();
+                            }
+                            _ => {
+                                let other = write_antigravity_cli_db_with(&root.path().join("other"), "other", "second", false);
+                                let blob: Vec<u8> = other.query_row("SELECT data FROM gen_metadata", [], |row| row.get(0)).unwrap();
+                                db.execute("INSERT INTO gen_metadata VALUES(1,?1,0)", [&blob]).unwrap();
+                            }
+                        }
+                    }
+                    snapshots[0] = try_synchronize_local_usage_sources(
+                        &contexts[0], options.clone(), mode, &snapshots[0], std::slice::from_ref(&db_path),
+                    ).unwrap().expect("existing database descriptor must be eligible");
+                    snapshots[1] = synchronize_local_usage(&contexts[1], options.clone(), mode).unwrap();
+                    let rows = snapshots.each_ref().map(|snapshot| {
+                        let mut rows = Vec::new();
+                        visit_local_usage_snapshot(snapshot, LocalUsageQuery::default(), &|_| true, &mut |row| rows.push(row.clone())).unwrap();
+                        rows
+                    });
+                    let expected_output = match client {
+                        "zed" => [7, 14],
+                        "micode" => [50, 100],
+                        _ => [300, 600],
+                    };
+                    assert_eq!(rows[0].iter().map(|row| row.tokens.output).sum::<i64>(), expected_output[step], "{client}");
+                    assert_eq!(bincode::serialize(&rows[0]).unwrap(), bincode::serialize(&rows[1]).unwrap(), "{client} {mode:?} step {step}");
+                }
+            }
+        }
     }
 
     #[test]

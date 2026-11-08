@@ -240,11 +240,24 @@ impl UsageSnapshot {
         } else {
             None
         };
+        let mut cached =
+            cached.filter(|cached| !cached.report_ready && cached.identity.matches(self));
+        if let Some(prepared) = &cached {
+            prepared.query.pin(self)?;
+            let schema_cookie: i64 = prepared.query.db
+                .pragma_query_value(None, "schema_version", |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            if schema_cookie != prepared.query.schema_cookie {
+                prepared.query.unpin()?;
+                cached = None;
+            }
+        }
         let prepared =
-            match cached.filter(|cached| !cached.report_ready && cached.identity.matches(self)) {
+            match cached {
                 Some(cached) => cached,
                 None => {
                     let query = QueryState::open(&self.root)?;
+                    query.pin(self)?;
                     let retained = local
                         && RETAINED_HISTORY_PREPARATIONS
                             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -270,7 +283,6 @@ impl UsageSnapshot {
                     }
                 }
             };
-        prepared.query.pin(self)?;
         // Unix fresh and retained readers both keep full inode admission.
         // Non-Unix readers are always fresh, admitted by open_database + pin.
         #[cfg(unix)]
@@ -446,6 +458,7 @@ impl UsageQuery {
 pub(crate) struct QueryState {
     db: Connection,
     store_epoch: [u8; 16],
+    schema_cookie: i64,
     pending_scope: std::cell::Cell<Option<i64>>,
     pending_mode: std::cell::Cell<SelectionMode>,
     read_pinned: std::cell::Cell<bool>,
@@ -454,6 +467,7 @@ pub(crate) struct QueryState {
     report_reused: std::cell::Cell<bool>,
     complete_sources: std::cell::Cell<Option<(i64, i64, u64)>>,
     seeded_cache_descriptors: std::cell::Cell<bool>,
+    seeded_scope_sources: std::cell::Cell<bool>,
     inherited_scope: std::cell::Cell<Option<i64>>,
     #[cfg(test)]
     completeness_checks: std::cell::Cell<u64>,
@@ -744,11 +758,16 @@ impl QueryState {
             CREATE INDEX sq_output_time ON sq_output(timestamp,rank);
             CREATE TEMP TABLE sq_recent_rows(kind TEXT NOT NULL,lane TEXT NOT NULL,source_order INTEGER NOT NULL,ordinal INTEGER NOT NULL,PRIMARY KEY(kind,lane,source_order,ordinal)) WITHOUT ROWID;
             CREATE TEMP TABLE sq_recent_keys(lane TEXT NOT NULL,dedup TEXT NOT NULL,PRIMARY KEY(lane,dedup)) WITHOUT ROWID;
-            CREATE TEMP TABLE sq_sources(lane TEXT NOT NULL,source_order INTEGER NOT NULL,miss INTEGER NOT NULL,seeded_seen INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(lane,source_order)) WITHOUT ROWID;")
+            CREATE TEMP TABLE sq_sources(lane TEXT NOT NULL,source_order INTEGER NOT NULL,miss INTEGER NOT NULL,PRIMARY KEY(lane,source_order)) WITHOUT ROWID;
+            CREATE TEMP TABLE sq_source_visits(kind TEXT NOT NULL,lane TEXT NOT NULL,source_order INTEGER NOT NULL,PRIMARY KEY(kind,lane,source_order)) WITHOUT ROWID;")
+            .map_err(|error| error.to_string())?;
+        let schema_cookie = db
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
             .map_err(|error| error.to_string())?;
         Ok(Self {
             db,
             store_epoch,
+            schema_cookie,
             pending_scope: std::cell::Cell::new(None),
             pending_mode: std::cell::Cell::new(SelectionMode::Report),
             read_pinned: std::cell::Cell::new(false),
@@ -757,6 +776,7 @@ impl QueryState {
             report_reused: std::cell::Cell::new(false),
             complete_sources: std::cell::Cell::new(None),
             seeded_cache_descriptors: std::cell::Cell::new(false),
+            seeded_scope_sources: std::cell::Cell::new(false),
             inherited_scope: std::cell::Cell::new(None),
             #[cfg(test)]
             completeness_checks: std::cell::Cell::new(0),
@@ -911,7 +931,7 @@ impl QueryState {
                     || !(phase == 0
                         || (phase == 1
                             && snapshot.mode == SelectionMode::Report
-                            && matches!(lane, "pi" | "kimchi" | "senpi" | "omp")))
+                            && matches!(lane, "pi" | "kimchi" | "senpi" | "omp" | "micode")))
                     || !matches!(
                         row.get_ref(6).map_err(|error| error.to_string())?,
                         rusqlite::types::ValueRef::Null
@@ -930,6 +950,10 @@ impl QueryState {
                     "kimchi" => ClientId::Kimchi,
                     "senpi" => ClientId::Senpi,
                     "omp" => ClientId::Omp,
+                    "hermes" if !headless && !tag => ClientId::Hermes,
+                    "zed" if !headless && !tag => ClientId::Zed,
+                    "antigravity-cli" if !headless && !tag => ClientId::AntigravityCli,
+                    "micode" if !headless && tag => ClientId::MiMoCode,
                     _ => return Ok(None),
                 };
                 if rows.next().map_err(|error| error.to_string())?.is_some() {
@@ -949,12 +973,13 @@ impl QueryState {
         result
     }
 
-    /// Carry immutable descriptors, not historical message payloads. Recheck
-    /// admission under the write transaction before copying the base scope.
-    pub(crate) fn copy_scope_sources(
+    /// Inherit a targeted capture without pruning unvisited sources. Only an
+    /// unvisited Report source that must warm needs eager descriptor staging.
+    pub(crate) fn inherit_scope_sources(
         &self,
         previous: &UsageSnapshot,
         next: &UsageSnapshot,
+        changed: &[IncrementalSource],
     ) -> Result<bool, String> {
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -982,6 +1007,35 @@ impl QueryState {
         // retained authority. Changed sources replace these copied descriptors
         // with the phase selected by the same cache-hit gate as full ingestion.
         self.admit_staging(&transaction)?;
+        let mut needs_warming = false;
+        if next.mode == SelectionMode::Report {
+            let mut statement = transaction.prepare_cached(
+                "SELECT s.lane,s.source_order FROM sq_scope_source_current s
+                 WHERE s.scope_id=(SELECT scope_id FROM sq_scope_generations WHERE id=?1)
+                   AND s.kind='cache' AND s.phase=1
+                   AND EXISTS(SELECT 1 FROM mc_versions v
+                       WHERE v.source_id=s.cache_source_id AND v.generation=s.cache_generation
+                         AND v.cacheable!=0 AND v.message_count!=0)",
+            ).map_err(|error| error.to_string())?;
+            let mut rows = statement.query([previous.generation])
+                .map_err(|error| error.to_string())?;
+            while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+                let lane = row.get_ref(0).map_err(|error| error.to_string())?;
+                let lane = lane.as_str().map_err(|error| error.to_string())?;
+                let index: usize = row.get(1).map_err(|error| error.to_string())?;
+                // Changed files are reclassified by their own staging call.
+                // The admitted incremental plan is bounded to 256 sources.
+                if !changed.iter().any(|source| source.client.as_str() == lane && source.index == index) {
+                    needs_warming = true;
+                    break;
+                }
+            }
+        }
+        if !needs_warming {
+            transaction.commit().map_err(|error| error.to_string())?;
+            self.inherited_scope.set(Some(previous.generation));
+            return Ok(true);
+        }
         transaction
             .execute(
                 "INSERT INTO sq_scope_source_pins
@@ -1005,21 +1059,48 @@ impl QueryState {
         Ok(true)
     }
 
-    /// Inherit only a cache-only current scope; other descriptor kinds use the
-    /// ordinary staging path. No WAL snapshot is held across source parsing.
-    pub(crate) fn seed_cache_descriptors(&self) -> Result<(), String> {
+    /// Allocate after sources visited in this full discovery, not old archives.
+    pub(crate) fn next_source_order(&self, lane: &str, kind: Option<&str>) -> Result<usize, String> {
+        let transaction = if self.db.is_autocommit() {
+            Some(self.db.unchecked_transaction().map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        let generation = self.admit_staging(&self.db)?;
+        let source = self.inherited_base_on(&self.db, generation)?.unwrap_or(generation);
+        let max: Option<i64> = self.db.prepare_cached(
+            "SELECT MAX(s.source_order) FROM sq_scope_sources s
+             WHERE s.scope_generation=?1 AND s.lane=?2 AND (?3 IS NULL OR s.kind=?3)
+               AND (?4=0 OR EXISTS(SELECT 1 FROM temp.sq_source_visits seen
+                   WHERE seen.kind=s.kind AND seen.lane=s.lane AND seen.source_order=s.source_order))",
+        ).map_err(|error| error.to_string())?
+            .query_row(params![source, lane, kind, self.seeded_scope_sources.get()], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        let next = usize::try_from(max.unwrap_or(-1).checked_add(1)
+            .ok_or("usage source order overflow")?)
+            .map_err(|_| "usage source order is invalid")?;
+        if let Some(transaction) = transaction {
+            transaction.commit().map_err(|error| error.to_string())?;
+        }
+        Ok(next)
+    }
+
+    /// Compare a full discovery with the current descriptors without copying them.
+    /// Visit coverage distinguishes discovery from targeted inheritance.
+    pub(crate) fn seed_scope_sources(&self) -> Result<(), String> {
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         ).map_err(|error| error.to_string())?;
         let generation = self.admit_staging(&transaction)?;
-        transaction.execute("UPDATE temp.sq_sources SET seeded_seen=0 WHERE seeded_seen!=0", [])
+        transaction.execute("DELETE FROM temp.sq_source_visits", [])
             .map_err(|error| error.to_string())?;
         let base: Option<i64> = transaction.query_row(
             "SELECT s.current_generation FROM sq_scope_generations g JOIN sq_scopes s ON s.id=g.scope_id
              WHERE g.id=?1 AND s.current_generation IS NOT NULL
                AND EXISTS(SELECT 1 FROM sq_scope_source_current c WHERE c.scope_id=s.id)
-               AND NOT EXISTS(SELECT 1 FROM sq_scope_source_current c WHERE c.scope_id=s.id AND c.kind!='cache')",
+               AND NOT EXISTS(SELECT 1 FROM sq_scope_source_current c WHERE c.scope_id=s.id
+                   AND c.kind NOT IN ('cache','observed','observed-legacy','opencode-sqlite','opencode-json'))",
             [generation], |row| row.get(0),
         ).optional().map_err(|error| error.to_string())?;
         if base.is_none() {
@@ -1034,6 +1115,7 @@ impl QueryState {
         transaction.commit().map_err(|error| error.to_string())?;
         self.inherited_scope.set(base);
         self.seeded_cache_descriptors.set(true);
+        self.seeded_scope_sources.set(true);
         Ok(())
     }
 
@@ -1065,7 +1147,8 @@ impl QueryState {
             db.execute(
                 "INSERT INTO sq_scope_source_pins
                  SELECT ?1,kind,lane,source_order,path,cache_source_id,cache_generation,generation,tag,headless,workspace,workspace_label,phase
-                 FROM sq_scope_sources WHERE scope_generation=?2 AND kind='cache'",
+                 FROM sq_scope_source_current
+                 WHERE scope_id=(SELECT scope_id FROM sq_scope_generations WHERE id=?2)",
                 params![generation, base],
             ).map_err(|error| error.to_string())?;
         }
@@ -1086,6 +1169,9 @@ impl QueryState {
                AND s.path=?4 AND s.cache_source_id=?5
                AND s.phase=?6 AND s.tag=?7 AND s.headless=?8
                AND s.generation IS NULL AND s.workspace IS NULL AND s.workspace_label IS NULL
+               AND NOT EXISTS(SELECT 1 FROM sq_scope_source_current observed
+                   WHERE observed.scope_id=owner.id AND observed.lane=s.lane
+                     AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy'))
                AND NOT EXISTS(SELECT 1 FROM sq_scope_source_pins observed
                    WHERE observed.scope_generation=?9 AND observed.lane=s.lane
                      AND observed.source_order=s.source_order AND observed.kind IN ('observed','observed-legacy'))"
@@ -1112,20 +1198,59 @@ impl QueryState {
 
     fn mark_cache_seen(&self, lane: &str, index: usize) -> Result<(), String> {
         if self.seeded_cache_descriptors.get() {
+            self.db.prepare_cached(
+                "INSERT OR IGNORE INTO temp.sq_sources(lane,source_order,miss) VALUES(?1,?2,0)",
+            ).map_err(|error| error.to_string())?
+                .execute(params![lane, index as i64]).map_err(|error| error.to_string())?;
+        }
+        self.mark_source_seen("cache", lane, index)
+    }
+
+    fn mark_source_seen(&self, kind: &str, lane: &str, index: usize) -> Result<(), String> {
+        if self.seeded_scope_sources.get() {
             self.db
                 .prepare_cached(
-                    "INSERT INTO sq_sources(lane,source_order,miss,seeded_seen) VALUES(?1,?2,0,1)
-                 ON CONFLICT(lane,source_order) DO UPDATE SET seeded_seen=1",
+                    "INSERT OR IGNORE INTO temp.sq_source_visits(kind,lane,source_order) VALUES(?1,?2,?3)",
                 )
                 .map_err(|error| error.to_string())?
-                .execute(params![lane, index as i64])
+                .execute(params![kind, lane, index as i64])
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
 
-    /// Unvisited inherited descriptors are not evidence of present sources.
-    /// Remove them before absent-source recovery applies its authority policy.
+    // Return the still-inherited base, or None after pruning staged pins. A
+    // transaction can remove every pin, so their absence alone cannot answer it.
+    fn prune_unvisited_on(
+        &self,
+        db: &Connection,
+        generation: i64,
+        cache_only: bool,
+    ) -> Result<Option<i64>, String> {
+        if let Some(base) = self.inherited_base_on(db, generation)? {
+            let missing: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sq_scope_sources s WHERE s.scope_generation=?1
+                 AND (?2=0 OR s.kind='cache')
+                 AND NOT EXISTS(SELECT 1 FROM temp.sq_source_visits seen
+                     WHERE seen.kind=s.kind AND seen.lane=s.lane AND seen.source_order=s.source_order))",
+                params![base, cache_only], |row| row.get(0),
+            ).map_err(|error| error.to_string())?;
+            if !missing {
+                return Ok(Some(base));
+            }
+            self.promote_inherited_on(db, generation)?;
+        }
+        db.execute(
+            "DELETE FROM sq_scope_source_pins AS s WHERE s.scope_generation=?1
+             AND (?2=0 OR s.kind='cache')
+             AND NOT EXISTS(SELECT 1 FROM temp.sq_source_visits seen
+                 WHERE seen.kind=s.kind AND seen.lane=s.lane AND seen.source_order=s.source_order)",
+            params![generation, cache_only],
+        ).map_err(|error| error.to_string())?;
+        Ok(None)
+    }
+
+    /// Drop absent live caches before durable recovery assigns archive orders.
     pub(crate) fn finish_seeded_cache_descriptors(&self) -> Result<(), String> {
         if !self.seeded_cache_descriptors.get() {
             return Ok(());
@@ -1136,30 +1261,9 @@ impl QueryState {
         )
         .map_err(|error| error.to_string())?;
         let generation = self.admit_staging(&transaction)?;
-        let base = self.inherited_base_on(&transaction, generation)?;
-        let mut promoted = base.is_none();
-        if let Some(base) = base {
-            let missing: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sq_scope_sources s WHERE s.scope_generation=?1
-                 AND NOT EXISTS(SELECT 1 FROM temp.sq_sources seen WHERE seen.lane=s.lane
-                    AND seen.source_order=s.source_order AND seen.seeded_seen=1))",
-                [base], |row| row.get(0),
-            ).map_err(|error| error.to_string())?;
-            if missing {
-                self.promote_inherited_on(&transaction, generation)?;
-                promoted = true;
-            }
-        }
-        transaction
-            .execute(
-                "DELETE FROM sq_scope_source_pins AS s WHERE s.scope_generation=?1 AND s.kind='cache'
-             AND NOT EXISTS(SELECT 1 FROM sq_sources seen WHERE seen.lane=s.lane
-                            AND seen.source_order=s.source_order AND seen.seeded_seen=1)",
-                [generation],
-            )
-            .map_err(|error| error.to_string())?;
+        let base = self.prune_unvisited_on(&transaction, generation, true)?;
         transaction.commit().map_err(|error| error.to_string())?;
-        if promoted { self.inherited_scope.set(None); }
+        self.inherited_scope.set(base);
         self.seeded_cache_descriptors.set(false);
         Ok(())
     }
@@ -1283,6 +1387,31 @@ impl QueryState {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn identical_plain_source_on(
+        &self,
+        db: &Connection,
+        generation: i64,
+        kind: &str,
+        lane: &str,
+        index: usize,
+        path: &[u8],
+        reference: (Option<i64>, Option<i64>, Option<i64>),
+        tag: bool,
+    ) -> Result<bool, String> {
+        let source = self.inherited_base_on(db, generation)?.unwrap_or(generation);
+        db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sq_scope_sources
+             WHERE scope_generation=?1 AND kind=?2 AND lane=?3 AND source_order=?4 AND path=?5
+               AND cache_source_id IS ?6 AND cache_generation IS ?7 AND generation IS ?8
+               AND tag=?9 AND headless=0 AND phase=0 AND workspace IS NULL AND workspace_label IS NULL)",
+        ).map_err(|error| error.to_string())?
+            .query_row(
+                params![source, kind, lane, index as i64, path, reference.0, reference.1, reference.2, tag],
+                |row| row.get(0),
+            ).map_err(|error| error.to_string())
+    }
+
     pub(crate) fn observe_cache(
         &self,
         path: &Path,
@@ -1313,7 +1442,6 @@ impl QueryState {
             return Err("retained cache registration requires a transaction".into());
         }
         let generation = self.admit_staging(db)?;
-        self.promote_inherited_on(db, generation)?;
         let path = bincode::options()
             .serialize(&crate::message_cache::CachedPath::from_path(path))
             .map_err(|error| error.to_string())?;
@@ -1340,6 +1468,14 @@ impl QueryState {
             } else {
                 "observed-legacy"
             };
+            if self.identical_plain_source_on(
+                db, generation, kind, lane, index, &path,
+                (Some(metadata.source_id), Some(metadata.generation), None), tag,
+            )? {
+                self.mark_source_seen(kind, lane, index)?;
+                continue;
+            }
+            self.promote_inherited_on(db, generation)?;
             db.prepare_cached(
                 "DELETE FROM sq_scope_source_pins WHERE scope_generation=?1 AND kind=?2 AND lane=?3 AND source_order=?4",
             ).map_err(|error| error.to_string())?
@@ -1351,6 +1487,7 @@ impl QueryState {
             ).map_err(|error| error.to_string())?
                 .execute(params![generation,lane,index as i64,path,metadata.source_id,metadata.generation,kind,tag])
                 .map_err(|error| error.to_string())?;
+            self.mark_source_seen(kind, lane, index)?;
         }
         Ok(())
     }
@@ -1374,11 +1511,21 @@ impl QueryState {
             None
         };
         let generation = self.admit_staging(db)?;
-        self.promote_inherited_on(db, generation)?;
         let path = bincode::options()
             .serialize(&crate::message_cache::CachedPath::from_path(path))
             .map_err(|error| error.to_string())?;
-        db.execute("INSERT INTO sq_scope_source_pins(scope_generation,kind,lane,source_order,path,generation,tag,headless,phase) VALUES(?1,?2,'opencode',?3,?4,?5,0,0,0)",params![generation,if sqlite {"opencode-sqlite"}else{"opencode-json"},index as i64,path,key]).map_err(|error|error.to_string())?;
+        let kind = if sqlite { "opencode-sqlite" } else { "opencode-json" };
+        if !self.identical_plain_source_on(
+            db, generation, kind, "opencode", index, &path, (None, None, Some(key)), false,
+        )? {
+            self.promote_inherited_on(db, generation)?;
+            db.execute(
+                "DELETE FROM sq_scope_source_pins WHERE scope_generation=?1 AND kind=?2 AND lane='opencode' AND source_order=?3",
+                params![generation, kind, index as i64],
+            ).map_err(|error| error.to_string())?;
+            db.execute("INSERT INTO sq_scope_source_pins(scope_generation,kind,lane,source_order,path,generation,tag,headless,phase) VALUES(?1,?2,'opencode',?3,?4,?5,0,0,0)",params![generation,kind,index as i64,path,key]).map_err(|error|error.to_string())?;
+        }
+        self.mark_source_seen(kind, "opencode", index)?;
         if let Some(transaction) = transaction {
             transaction.commit().map_err(|error| error.to_string())?;
         }
@@ -1415,12 +1562,19 @@ impl QueryState {
     fn publish_inner(&self, snapshot: &mut UsageSnapshot, prepare: bool) -> Result<(), String> {
         self.finish_seeded_cache_descriptors()?;
         let staged_generation = snapshot.generation;
-        self.db
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|error| error.to_string())?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|error| error.to_string())?;
         let result = (|| {
             let staged = self.admit_staging(&self.db)?;
-            let inherited = self.inherited_base_on(&self.db, staged)?;
+            let required_headers = crate::message_cache::validate_collection_on(&transaction)?;
+            let inherited = if self.seeded_scope_sources.get() {
+                self.prune_unvisited_on(&transaction, staged, false)?
+            } else {
+                self.inherited_base_on(&self.db, staged)?
+            };
             crate::validate_scope_source_generations(&self.db, inherited.unwrap_or(snapshot.generation))?;
             let previous: Option<i64> = self
                 .db
@@ -1553,19 +1707,18 @@ impl QueryState {
                 }
             }
             crate::usage_store::discard_unreferenced_opencode_generations(&self.db)?;
-            crate::message_cache::collect_unreferenced_versions_on(&self.db)?;
+            crate::message_cache::collect_unreferenced_versions_on(required_headers)?;
             if prepare {
                 self.prepare_query(snapshot, UsageQuery::default())?;
             }
-            self.db
-                .execute_batch("COMMIT")
-                .map_err(|error| error.to_string())
+            transaction.commit().map_err(|error| error.to_string())
         })();
         if result.is_err() {
-            let _ = self.db.execute_batch("ROLLBACK");
             snapshot.generation = staged_generation;
         } else {
             self.pending_scope.set(None);
+            self.seeded_scope_sources.set(false);
+            self.inherited_scope.set(None);
         }
         result
     }
@@ -2008,37 +2161,34 @@ impl QueryState {
                 |row| row.get(0),
             ).map_err(|error| error.to_string())?;
             if !tied {
-                let mut sources = self.db.prepare_cached(
-                    "SELECT kind,lane,source_order,cache_source_id,cache_generation FROM sq_scope_source_current WHERE scope_id=?1 AND kind IN ('cache','observed','observed-legacy') AND (lane IN ('claude','codex'))=?2 ORDER BY lane,phase,source_order"
+                // An explicit unique rank lets SQLite stream source/ordinal
+                // order through the logical-row view without per-source sorts
+                // or a boundary query for every 512 rows.
+                self.db.execute_batch(
+                    "CREATE TEMP TABLE IF NOT EXISTS sq_replay_sources(
+                     rank INTEGER PRIMARY KEY,lane TEXT NOT NULL,source_order INTEGER NOT NULL,
+                     cache_source_id INTEGER,cache_generation INTEGER,tag INTEGER NOT NULL,
+                     headless INTEGER NOT NULL,workspace BLOB,workspace_label BLOB,phase INTEGER NOT NULL);
+                     DELETE FROM sq_replay_sources;"
                 ).map_err(|error| error.to_string())?;
-                let mut sources = sources.query(params![scope, only_cc]).map_err(|error| error.to_string())?;
-                let mut boundary = self.db.prepare_cached(
-                    "SELECT MAX(ordinal) FROM (SELECT ordinal FROM mc_logical_rows WHERE source_id=?1 AND generation=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT 512)"
+                self.db.execute(
+                    "INSERT INTO sq_replay_sources(lane,source_order,cache_source_id,cache_generation,tag,headless,workspace,workspace_label,phase)
+                     SELECT lane,source_order,cache_source_id,cache_generation,tag,headless,workspace,workspace_label,phase
+                     FROM sq_scope_source_current
+                     WHERE scope_id=?1 AND kind IN ('cache','observed','observed-legacy')
+                       AND (lane IN ('claude','codex'))=?2 ORDER BY lane,phase,source_order",
+                    params![scope, only_cc],
                 ).map_err(|error| error.to_string())?;
-                let mut replay = self.db.prepare_cached(
+                self.db.execute(
                     "INSERT INTO sq_rows(lane,source_order,phase,retained,global_storage,session,workspace,dedup,model,workspace_label,timestamp,payload,payload_digest,client,provider,headless,cache_source_id,cache_generation,cache_ordinal,cache_format)
-                     SELECT s.lane,s.source_order,CASE WHEN r.retained!=0 THEN 2 ELSE s.phase END,r.retained,s.tag,r.session_id,COALESCE(s.workspace,r.workspace),r.dedup_key,r.model_id,COALESCE(s.workspace_label,r.workspace_label),r.timestamp,CASE WHEN ?7 OR ?8 THEN NULL ELSE r.message END,CASE WHEN ?7 OR ?8 THEN NULL ELSE r.digest END,r.client,r.provider_id,s.headless,r.source_id,r.generation,r.ordinal,r.format_version
-                     FROM sq_scope_source_current s CROSS JOIN mc_logical_rows r
-                     WHERE s.scope_id=?1 AND s.kind=?2 AND s.lane=?3 AND s.source_order=?4 AND r.source_id=s.cache_source_id AND r.generation=s.cache_generation AND r.ordinal>=?5 AND r.ordinal<=?6 ORDER BY r.ordinal"
+                     SELECT s.lane,s.source_order,CASE WHEN r.retained!=0 THEN 2 ELSE s.phase END,r.retained,s.tag,r.session_id,COALESCE(s.workspace,r.workspace),r.dedup_key,r.model_id,COALESCE(s.workspace_label,r.workspace_label),r.timestamp,CASE WHEN ?1 OR ?2 THEN NULL ELSE r.message END,CASE WHEN ?1 OR ?2 THEN NULL ELSE r.digest END,r.client,r.provider_id,s.headless,r.source_id,r.generation,r.ordinal,r.format_version
+                     FROM sq_replay_sources s CROSS JOIN mc_logical_rows r
+                     WHERE r.source_id=s.cache_source_id AND r.generation=s.cache_generation
+                     ORDER BY s.rank,r.ordinal",
+                    params![only_cc, self.canonical_payloads.get()],
                 ).map_err(|error| error.to_string())?;
-                while let Some(source) = sources.next().map_err(|error| error.to_string())? {
-                    let kind = source.get_ref(0).map_err(|error| error.to_string())?
-                        .as_str().map_err(|error| error.to_string())?;
-                    let lane = source.get_ref(1).map_err(|error| error.to_string())?
-                        .as_str().map_err(|error| error.to_string())?;
-                    let order: i64 = source.get(2).map_err(|error| error.to_string())?;
-                    let id: Option<i64> = source.get(3).map_err(|error| error.to_string())?;
-                    let generation: Option<i64> = source.get(4).map_err(|error| error.to_string())?;
-                    let (Some(id), Some(generation)) = (id, generation) else { continue };
-                    let mut after = i64::MIN;
-                    loop {
-                        let end: Option<i64> = boundary.query_row(params![id, generation, after], |row| row.get(0)).map_err(|error| error.to_string())?;
-                        let Some(end) = end else { break };
-                        replay.execute(params![scope, kind, lane, order, after, end, only_cc, self.canonical_payloads.get()]).map_err(|error| error.to_string())?;
-                        let Some(next) = end.checked_add(1) else { break };
-                        after = next;
-                    }
-                }
+                self.db.execute("DELETE FROM sq_replay_sources", [])
+                    .map_err(|error| error.to_string())?;
                 return Ok(());
             }
         }
@@ -2163,7 +2313,7 @@ impl QueryState {
             return Ok(());
         }
         crate::message_cache::install_logical_views_on(&self.db)?;
-        crate::message_cache::validate_scope_metadata_on(&self.db, snapshot.generation)?;
+        // publish_inner already validated this scope in the same write transaction.
         self.check_report_side_complete(snapshot, true)?;
         self.check_report_side_complete(snapshot, false)?;
         if self.reuse_decision_index(snapshot, 3, true)? {
@@ -2856,28 +3006,27 @@ pub(crate) fn carry_absent_durable_sources(
     let transaction =
         rusqlite::Transaction::new_unchecked(&query.db, rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-    let generation = query.admit_staging(&transaction)?;
-    query.promote_inherited_on(&transaction, generation)?;
+    query.admit_staging(&transaction)?;
     for lane in lanes {
         let cohorts = grouped.remove(&lane).unwrap_or_default();
         if cohorts.is_empty() {
             continue;
         }
-        let generation = query.pending_generation()?;
-        let base: i64 = query
-            .db
-            .query_row(
-                "SELECT COALESCE(MAX(source_order),-1) FROM sq_scope_sources WHERE scope_generation=?1 AND lane=?2",
-                rusqlite::params![generation, lane],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
+        let base = query.next_source_order(&lane, None)?;
         for (position, (decoded, history)) in cohorts.into_iter().enumerate() {
-            let order = (base + 1 + position as i64).max(0) as usize;
-            // Carried cohorts replay exactly like live ones, including the
-            // raw-source tag the Kiro suppression gate reads.
-            let tag = lane == ClientId::Kiro.as_str()
-                && sessions::kiro::is_kiro_global_storage_source(&decoded);
+            let order = base.checked_add(position)
+                .filter(|order| i64::try_from(*order).is_ok())
+                .ok_or("usage source order overflow")?;
+            // Restore the live source classification for arbitration.
+            let tag = ClientId::from_str(&lane).is_some_and(|client| {
+                if client == ClientId::Kiro {
+                    sessions::kiro::is_kiro_global_storage_source(&decoded)
+                } else if client == ClientId::Copilot {
+                    decoded == home.join(".copilot/data.db")
+                } else {
+                    local_dedups(client, &decoded)
+                }
+            });
             query.observe_cache_on(&transaction, &decoded, &history, &lane, order, tag)?;
         }
     }
@@ -3199,6 +3348,37 @@ pub(crate) fn stage_pi_source(
     cache.write_source(
         identity, path, fingerprint.clone(), None, append, None, &mut |_| {},
         &mut |db, metadata| {
+            // Cursor-only parsing preserves the published phase, not an
+            // unconditional warm phase: either promotion or demotion can
+            // change duplicate winners and sequential floating-point sums.
+            let previous: Option<(i64, i32)> = if phase == 1 && cached.is_some()
+                && metadata.cacheable && metadata.message_count != 0 {
+                db.prepare_cached(
+                    "SELECT s.cache_generation,s.phase FROM sq_scope_generations staged
+                     JOIN sq_scopes owner ON owner.id=staged.scope_id
+                     JOIN sq_scope_source_current s ON s.scope_id=owner.id
+                     JOIN mc_sources source ON source.id=s.cache_source_id AND source.path=s.path
+                     WHERE staged.id=?1 AND s.kind='cache' AND s.cache_source_id=?2
+                       AND s.lane=?3 AND s.source_order=?4 AND s.tag=?5 AND s.headless=0
+                       AND s.phase IN (0,1) AND s.generation IS NULL
+                       AND s.workspace IS NULL AND s.workspace_label IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM sq_scope_source_current observed
+                           WHERE observed.scope_id=owner.id AND observed.lane=s.lane
+                             AND observed.source_order=s.source_order
+                             AND observed.kind IN ('observed','observed-legacy'))",
+                ).map_err(|error| error.to_string())?
+                 .query_row(params![query.admit_staging(db)?, metadata.source_id, identity.namespace, index as i64, tag],
+                    |row| Ok((row.get(0)?, row.get(1)?)))
+                 .optional().map_err(|error| error.to_string())?
+            } else {
+                None
+            };
+            let phase = match previous {
+                Some((generation, previous_phase)) if crate::message_cache::same_report_facts_on(
+                    db, metadata.source_id, generation, metadata.generation,
+                )? => previous_phase,
+                _ => phase,
+            };
             query.register_cache_on(db, path, metadata, identity.namespace, index, phase, tag, false)
         },
         |writer| {
@@ -3229,7 +3409,7 @@ pub(crate) fn pi_source_fingerprint(
     identity: CacheIdentity,
     path: &Path,
 ) -> Result<Option<SourceFingerprint>, String> {
-    pi_source_fingerprint_for_scan(cache, identity, path, false)
+    pi_source_fingerprint_for_scan(cache, identity, path, false, None)
 }
 
 fn pi_source_fingerprint_for_scan(
@@ -3237,6 +3417,7 @@ fn pi_source_fingerprint_for_scan(
     identity: CacheIdentity,
     path: &Path,
     classify_only: bool,
+    captured: Option<&crate::LocalSourceWatchManifest>,
 ) -> Result<Option<SourceFingerprint>, String> {
     let cached = cache
         .metadata(identity, path)?
@@ -3248,6 +3429,11 @@ fn pi_source_fingerprint_for_scan(
         // An empty result must not hide a same-size, same-mtime edit outside
         // sampled regions. Verify its complete contents before reusing it.
         return Ok(SourceFingerprint::from_path(path));
+    }
+    if let (Some(metadata), Some(captured)) = (&cached, captured) {
+        if captured.captured_primary_matches(path, &metadata.fingerprint)? {
+            return Ok(cached.map(|metadata| metadata.fingerprint));
+        }
     }
     let previous = cached.as_ref().map(|metadata| &metadata.fingerprint);
     let status = if classify_only {
@@ -3281,6 +3467,7 @@ pub(crate) fn ingest_pi_sources(
     identity: CacheIdentity,
     paths: &[std::path::PathBuf],
     mode: SelectionMode,
+    captured: Option<&crate::LocalSourceWatchManifest>,
 ) -> Result<(), String> {
     ingest_sources_inner(
         query,
@@ -3290,7 +3477,7 @@ pub(crate) fn ingest_pi_sources(
         identity.namespace,
         mode,
         &|cache, path, classify_only| {
-            pi_source_fingerprint_for_scan(cache, identity, path, classify_only)
+            pi_source_fingerprint_for_scan(cache, identity, path, classify_only, captured)
         },
         &|_| true,
         true,
@@ -5149,7 +5336,7 @@ mod tests {
         // Targeted capture must warm unchanged descriptors in every Report
         // lane, not only the producer named in its changed-path plan.
         assert!(warm
-            .copy_scope_sources(&mixed_snapshot, &warm_snapshot)
+            .inherit_scope_sources(&mixed_snapshot, &warm_snapshot, &[])
             .unwrap());
         for (index, path) in paths.iter().enumerate() {
             let current = cache.metadata(identity, path).unwrap().unwrap();
@@ -5409,6 +5596,7 @@ mod tests {
                 SelectionMode::Report,
             )
             .unwrap();
+        next.seed_scope_sources().unwrap();
         let current = cache.metadata(identity, &live_path).unwrap().unwrap();
         next.register_cache(&live_path, &current, "pi", 0, 0, false, false)
             .unwrap();
@@ -5431,6 +5619,227 @@ mod tests {
             .select_lane("pi", SelectionMode::Report, true)
             .unwrap();
         assert_eq!(inputs(&reader, "pi", None, None), vec![10, 11]);
+        reader.unpin().unwrap();
+        for _ in 0..2 {
+            let warm = query(root.path());
+            let mut same = warm.begin_scope(
+                root.path(), &context, &["pi".to_string()], None, SelectionMode::Report,
+            ).unwrap();
+            changed_copy_guard(&warm.db, same.generation);
+            warm.seed_scope_sources().unwrap();
+            warm.register_cache(&live_path, &current, "pi", 0, 0, false, false).unwrap();
+            carry_absent_durable_sources(&warm, &cache, &context, &rescan, &home, &["pi".to_string()])
+                .unwrap();
+            warm.publish(&mut same).unwrap();
+            assert_eq!(same.generation, revived.generation);
+            let mut actual = consumer_inputs(&same);
+            actual.sort_unstable();
+            assert_eq!(actual, vec![10, 11]);
+            warm.db.execute_batch("DROP TRIGGER reject_retired_copy").unwrap();
+        }
+    }
+
+    #[test]
+    fn carried_simple_sources_keep_local_dedup_and_recent_cohorts() {
+        for (client, relative) in [
+            (ClientId::Pi, ".pi/agent/sessions"),
+            (ClientId::Omp, ".omp/agent/sessions"),
+        ] {
+            let root = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let dir = home.join(relative);
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths = [dir.join("a.jsonl"), dir.join("b.jsonl")];
+            for path in &paths {
+                std::fs::write(path, b"fixture").unwrap();
+            }
+            let context = ResolvedLocalSourceContext::capture(
+                Some(home.clone()), false, crate::scanner::ScannerSettings::default(),
+            ).unwrap();
+            let clients = vec![client.as_str().to_string()];
+            let cache = SourceMessageCache::open_from_root(Some(root.path()));
+            let identity = CacheIdentity::for_client(client);
+            let first = query(root.path());
+            let mut snapshot = first.begin_scope(
+                root.path(), &context, &clients, None, SelectionMode::LocalClients,
+            ).unwrap();
+            for (index, path) in paths.iter().enumerate() {
+                cache.write_source(
+                    identity, path, SourceFingerprint::from_path_samples_only(path).unwrap(),
+                    None, None, None, &mut |_| {},
+                    &mut |db, meta| first.register_cache_on(
+                        db, path, meta, client.as_str(), index, 0, true, false,
+                    ),
+                    |writer| {
+                        let rows = if index == 0 {
+                            vec![(100, Some("shared"), 10), (200, None, 1),
+                                 (200, Some(""), 3)]
+                        } else {
+                            vec![(200, Some("shared"), 45), (200, None, 2),
+                                 (200, Some(""), 4)]
+                        };
+                        for (time, key, tokens) in rows {
+                            writer.push(&message(client.as_str(), "s", time, key, tokens), false, false)?;
+                        }
+                        Ok(())
+                    },
+                ).unwrap();
+            }
+            first.publish(&mut snapshot).unwrap();
+            let read = |snapshot: &UsageSnapshot, from| {
+                let mut rows = Vec::new();
+                crate::visit_local_usage_snapshot(
+                    snapshot,
+                    UsageQuery { from_ms: from, ..UsageQuery::compact() },
+                    &|_| true,
+                    &mut |row| rows.push((row.timestamp, row.dedup_key.clone(), row.tokens.input)),
+                ).unwrap();
+                rows
+            };
+            let all = read(&snapshot, None);
+            let recent = read(&snapshot, Some(200));
+            assert_eq!(all, vec![(100, Some("shared".into()), 10), (200, None, 1),
+                                 (200, Some("".into()), 3), (200, None, 2)]);
+            assert_eq!(recent, vec![(200, None, 1), (200, Some("".into()), 3), (200, None, 2)]);
+            // Keep the winner live first, then carry both sources and reopen.
+            for removed in [1, 0] {
+                std::fs::remove_file(&paths[removed]).unwrap();
+                let scan = crate::scanner::scan_all_clients_with_source_context(&context, &clients).unwrap();
+                assert!(scan.discovery_error.is_none());
+                let next = query(root.path());
+                let mut carried = next.begin_scope(
+                    root.path(), &context, &clients, None, SelectionMode::LocalClients,
+                ).unwrap();
+                if removed == 1 {
+                    let metadata = cache.metadata(identity, &paths[0]).unwrap().unwrap();
+                    next.register_cache(&paths[0], &metadata, client.as_str(), 0, 0, true, false).unwrap();
+                }
+                carry_absent_durable_sources(&next, &cache, &context, &scan, &home, &clients).unwrap();
+                next.publish(&mut carried).unwrap();
+                assert_eq!(read(&carried, None), all);
+                assert_eq!(read(&carried, Some(200)), recent);
+                drop(next);
+                assert_eq!(read(&carried, None), all);
+                assert_eq!(read(&carried, Some(200)), recent);
+            }
+        }
+    }
+
+    #[test]
+    fn carried_sources_use_each_simple_lane_live_tag_policy() {
+        for (client, relative, dedups) in [
+            (ClientId::Pi, "source", true),
+            (ClientId::Kimchi, "source", true),
+            (ClientId::Senpi, "source", true),
+            (ClientId::Omp, "source", true),
+            (ClientId::Junie, "source", true),
+            (ClientId::OpenCodeReview, "source", true),
+            (ClientId::Augment, "source", true),
+            (ClientId::Hindsight, "source", true),
+            (ClientId::Muse, "source", true),
+            (ClientId::Jcode, "source", true),
+            (ClientId::MiMoCode, "source", true),
+            (ClientId::Kimi, "session/agents/main/wire.jsonl", true),
+            (ClientId::Kimi, "session/wire.jsonl", false),
+            (ClientId::Amp, "source", false),
+        ] {
+            let root = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let extra = home.join("extra");
+            let path = extra.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"fixture").unwrap();
+            let settings = crate::scanner::ScannerSettings {
+                extra_scan_paths: std::collections::BTreeMap::from([
+                    (client.as_str().to_string(), vec![extra]),
+                ]),
+                ..Default::default()
+            };
+            let context = ResolvedLocalSourceContext::capture(Some(home.clone()), false, settings).unwrap();
+            let clients = vec![client.as_str().to_string()];
+            let cache = SourceMessageCache::open_from_root(Some(root.path()));
+            let first = query(root.path());
+            let mut snapshot = first.begin_scope(
+                root.path(), &context, &clients, None, SelectionMode::LocalClients,
+            ).unwrap();
+            cache.write_source(
+                CacheIdentity::for_client(client), &path,
+                SourceFingerprint::from_path_samples_only(&path).unwrap(),
+                None, None, None, &mut |_| {},
+                &mut |db, meta| first.register_cache_on(
+                    db, &path, meta, client.as_str(), 0, 0, local_dedups(client, &path), false,
+                ),
+                |writer| {
+                    for tokens in [10, 45] {
+                        writer.push(&message(client.as_str(), "s", 200, Some("shared"), tokens), false, false)?;
+                    }
+                    Ok(())
+                },
+            ).unwrap();
+            first.publish(&mut snapshot).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let scan = crate::scanner::scan_all_clients_with_source_context(&context, &clients).unwrap();
+            assert!(scan.admits_durable_source(client.as_str(), &path), "{}", client.as_str());
+            let next = query(root.path());
+            let mut carried = next.begin_scope(
+                root.path(), &context, &clients, None, SelectionMode::LocalClients,
+            ).unwrap();
+            carry_absent_durable_sources(&next, &cache, &context, &scan, &home, &clients).unwrap();
+            next.publish(&mut carried).unwrap();
+            let reader = query(root.path());
+            reader.pin(&carried).unwrap();
+            reader.replay_snapshot(&carried).unwrap();
+            reader.select_lane(client.as_str(), SelectionMode::LocalClients, true).unwrap();
+            assert_eq!(inputs(&reader, client.as_str(), None, None),
+                       if dedups { vec![10] } else { vec![10, 45] }, "{}", client.as_str());
+            reader.unpin().unwrap();
+        }
+    }
+
+    #[test]
+    fn carried_copilot_desktop_preserves_session_authority() {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let desktop = home.join(".copilot/data.db");
+        let local = home.join(".copilot/local.jsonl");
+        std::fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        for path in [&desktop, &local] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let context = ResolvedLocalSourceContext::capture(
+            Some(home.clone()), false, crate::scanner::ScannerSettings::default(),
+        ).unwrap();
+        let clients = vec!["copilot".to_string()];
+        let cache = SourceMessageCache::open_from_root(Some(root.path()));
+        let first = query(root.path());
+        let mut snapshot = first.begin_scope(
+            root.path(), &context, &clients, None, SelectionMode::LocalClients,
+        ).unwrap();
+        for (index, (path, input, tag)) in [(&local, 10, false), (&desktop, 45, true)].into_iter().enumerate() {
+            cache.write_source(
+                CacheIdentity::for_client(ClientId::Copilot), path,
+                SourceFingerprint::from_path_samples_only(path).unwrap(),
+                None, None, None, &mut |_| {},
+                &mut |db, meta| first.register_cache_on(db, path, meta, "copilot", index, 0, tag, false),
+                |writer| writer.push(&message("copilot", "shared", 200, None, input), false, false),
+            ).unwrap();
+        }
+        first.publish(&mut snapshot).unwrap();
+        std::fs::remove_file(&desktop).unwrap();
+        let scan = crate::scanner::scan_all_clients_with_source_context(&context, &clients).unwrap();
+        let next = query(root.path());
+        let mut carried = next.begin_scope(
+            root.path(), &context, &clients, None, SelectionMode::LocalClients,
+        ).unwrap();
+        let metadata = cache.metadata(CacheIdentity::for_client(ClientId::Copilot), &local).unwrap().unwrap();
+        next.register_cache(&local, &metadata, "copilot", 0, 0, false, false).unwrap();
+        carry_absent_durable_sources(&next, &cache, &context, &scan, &home, &clients).unwrap();
+        next.publish(&mut carried).unwrap();
+        let reader = query(root.path());
+        reader.pin(&carried).unwrap();
+        reader.replay_snapshot(&carried).unwrap();
+        reader.select_lane("copilot", SelectionMode::LocalClients, true).unwrap();
+        assert_eq!(inputs(&reader, "copilot", None, None), vec![10]);
         reader.unpin().unwrap();
     }
 
@@ -5815,7 +6224,7 @@ mod tests {
                 Ok(())
             })));
             let result = ingest_pi_sources(&staged, &mut cache, identity,
-                &[first.clone(), second], mode);
+                &[first.clone(), second], mode, None);
             PI_MESSAGE_HOOK.with(|slot| slot.borrow_mut().take());
             result.unwrap();
             staged.publish(&mut snapshot).unwrap();
@@ -5871,7 +6280,7 @@ mod tests {
                     None, SelectionMode::Report).unwrap();
                 if full {
                     ingest_pi_sources(&staged, cache, identity, std::slice::from_ref(&source),
-                        SelectionMode::Report).unwrap();
+                        SelectionMode::Report, None).unwrap();
                 } else {
                     let before = pi_source_fingerprint(cache, identity, &source).unwrap();
                     stage_pi_source(&staged, cache, identity, &source, before, 0, 1, true).unwrap();

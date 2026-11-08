@@ -385,6 +385,8 @@ fn initialize(connection: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS mc_namespaces(namespace TEXT PRIMARY KEY,signature BLOB NOT NULL);",
     ).map_err(sql_error)?;
     }
+    // Validate pointers before any additive migration can hide a missing header.
+    validate_required_headers_on(&transaction)?;
     // Optional derived parser state: old readers keep seeing NULL Codex
     // `resume` values for Pi-family rows and ignore this additive column.
     let pi_resume_column: bool = transaction.query_row(
@@ -446,21 +448,22 @@ fn read_metadata(
     // Durable queries serve the newest generation of a source identity even
     // when it is unlinked from discovery (active=0): absence only stops
     // future reads from revalidating it, never from serving its facts.
-    let current: Option<(i64, i64)> = connection
+    let current: Option<(i64, i64, bool)> = connection
         .query_row(
-            "SELECT id,generation FROM mc_sources WHERE namespace=?1 AND path=?2 AND scope=?3",
+            "SELECT id,generation,active FROM mc_sources WHERE namespace=?1 AND path=?2 AND scope=?3",
             params![
                 identity.namespace,
                 encode_path(path)?,
                 identity.scope.as_slice()
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(sql_error)?;
-    current
-        .map(|(id, generation)| read_version(connection, id, generation))
-        .transpose()
+    match current {
+        None | Some((_, 0, false)) => Ok(None),
+        Some((id, generation, _)) => read_version(connection, id, generation).map(Some),
+    }
 }
 
 fn decode_pi_resume(bytes: &[u8]) -> Result<sessions::pi::PiIncrementalCache, String> {
@@ -474,17 +477,31 @@ fn read_version(
     id: i64,
     generation: i64,
 ) -> Result<StoredMetadata, String> {
-    let (namespace,scope,parser_version,format_version,fingerprint,resume,message_count,retained_count,fallback_count,retained_digest,cacheable,codex_turn_count,codex_turn_digest) = connection.prepare_cached(
+    let mut statement = connection.prepare_cached(
         "SELECT s.namespace,s.scope,v.parser_version,v.format_version,v.fingerprint,v.resume,
-                v.message_count,v.retained_count,v.fallback_count,v.retained_digest,v.cacheable,v.codex_turn_count,v.codex_turn_digest
+                v.message_count,v.retained_count,v.fallback_count,v.retained_digest,v.cacheable,v.codex_turn_count,v.codex_turn_digest,
+                (SELECT value FROM mc_meta WHERE key='schema_version')
          FROM mc_sources s JOIN mc_versions v ON v.source_id=s.id
          WHERE s.id=?1 AND v.generation=?2",
-    ).map_err(sql_error)?.query_row(
-        params![id,generation],
-        |row| Ok((row.get::<_,String>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,u32>(2)?,row.get::<_,u32>(3)?,
-            row.get::<_,Vec<u8>>(4)?,row.get::<_,Option<Vec<u8>>>(5)?,row.get::<_,u64>(6)?,row.get::<_,u64>(7)?,
-            row.get::<_,u64>(8)?,row.get::<_,Vec<u8>>(9)?,row.get::<_,bool>(10)?,row.get::<_,u64>(11)?,row.get::<_,Vec<u8>>(12)?)),
     ).map_err(sql_error)?;
+    let mut rows = statement.query(params![id,generation]).map_err(sql_error)?;
+    let row = rows.next().map_err(sql_error)?
+        .ok_or_else(|| sql_error(rusqlite::Error::QueryReturnedNoRows))?;
+    read_version_row(connection, id, generation, row, false)
+}
+
+fn read_version_row(
+    connection: &Connection,
+    id: i64,
+    generation: i64,
+    row: &rusqlite::Row<'_>,
+    prefetched: bool,
+) -> Result<StoredMetadata, String> {
+    let (namespace,scope,parser_version,format_version,fingerprint,resume,message_count,retained_count,fallback_count,retained_digest,cacheable,codex_turn_count,codex_turn_digest,schema) = (|| {
+        Ok::<_,rusqlite::Error>((row.get::<_,String>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,u32>(2)?,row.get::<_,u32>(3)?,
+            row.get::<_,Vec<u8>>(4)?,row.get::<_,Option<Vec<u8>>>(5)?,row.get::<_,u64>(6)?,row.get::<_,u64>(7)?,
+            row.get::<_,u64>(8)?,row.get::<_,Vec<u8>>(9)?,row.get::<_,bool>(10)?,row.get::<_,u64>(11)?,row.get::<_,Vec<u8>>(12)?,row.get::<_,i64>(13)?))
+    })().map_err(sql_error)?;
     // Decode known old layouts by their recorded version. Non-retaining
     // namespaces may read the header for a cold reparse, never a warm reuse.
     if format_version != CACHE_FORMAT_VERSION && !matches!(format_version, 3 | 4) {
@@ -498,19 +515,20 @@ fn read_version(
     {
         return Err("source message cache metadata is invalid".to_string());
     }
-    let schema: i64 = connection
-        .prepare_cached("SELECT value FROM mc_meta WHERE key='schema_version'")
-        .map_err(sql_error)?
-        .query_row([], |row| row.get(0))
-        .map_err(sql_error)?;
     if schema == SCHEMA_VERSION {
-        let (row_generation,row_count,fallback_timestamp,recorded_format,turn_generation,digest): (i64,u64,Option<i64>,u32,i64,Vec<u8>) =
+        let read_reference = |row: &rusqlite::Row<'_>, offset: usize| {
+            Ok::<_, rusqlite::Error>((row.get::<_, i64>(offset)?, row.get::<_, u64>(offset+1)?,
+                row.get::<_, Option<i64>>(offset+2)?, row.get::<_, u32>(offset+3)?,
+                row.get::<_, i64>(offset+4)?, row.get::<_, Vec<u8>>(offset+5)?))
+        };
+        let (row_generation,row_count,fallback_timestamp,recorded_format,turn_generation,digest) = if prefetched {
+            read_reference(row, 18).map_err(sql_error)?
+        } else {
             connection.prepare_cached(
                 "SELECT row_generation,row_count,fallback_timestamp,format_version,turn_generation,reference_digest
                  FROM mc_generation_storage WHERE source_id=?1 AND generation=?2",
-            ).map_err(sql_error)?.query_row(
-                params![id,generation], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
-            ).map_err(sql_error)?;
+            ).map_err(sql_error)?.query_row(params![id,generation], |row| read_reference(row, 0)).map_err(sql_error)?
+        };
         let expected = encode_fact(&(
             id,
             generation,
@@ -539,9 +557,13 @@ fn read_version(
         && parser_version == current.parser_version {
         // SQLite invalidates/reprepares cached statements on schema changes.
         // Only legacy schemas need a column probe, after the direct query fails.
-        let result = connection.prepare_cached(
-            "SELECT pi_resume FROM mc_versions WHERE source_id=?1 AND generation=?2"
-        ).and_then(|mut statement| statement.query_row(params![id,generation], |row| row.get::<_,Option<Vec<u8>>>(0)));
+        let result = if prefetched {
+            row.get::<_,Option<Vec<u8>>>(24)
+        } else {
+            connection.prepare_cached(
+                "SELECT pi_resume FROM mc_versions WHERE source_id=?1 AND generation=?2"
+            ).and_then(|mut statement| statement.query_row(params![id,generation], |row| row.get::<_,Option<Vec<u8>>>(0)))
+        };
         match result {
             Ok(bytes) => bytes.as_deref().map(decode_pi_resume).transpose()?,
             Err(error) => {
@@ -628,7 +650,7 @@ pub(crate) fn same_report_facts_on(
         && old_format == new_format
         && old.parser_version == new.parser_version
         && old.metadata.cacheable == new.metadata.cacheable
-        && old_turns == new_turns
+        && (old.codex_turn_count == 0 || old_turns == new_turns)
         && old.codex_turn_count == new.codex_turn_count
         && old.codex_turn_digest == new.codex_turn_digest
         && old.metadata.retained_count == new.metadata.retained_count
@@ -791,6 +813,7 @@ impl SourceMessageCache {
     /// scanner no longer discovers, without re-reading native files.
     pub(crate) fn stored_sources(&self) -> Result<Vec<StoredSourceIdentity>, String> {
         self.with_database(None, |connection| {
+            validate_required_headers_on(connection)?;
             let mut statement = connection
                 .prepare("SELECT namespace,scope,path FROM mc_sources ORDER BY namespace,path")
                 .map_err(sql_error)?;
@@ -978,7 +1001,7 @@ impl SourceMessageCache {
     pub(crate) fn collect_unreferenced_versions(&self) -> Result<(), String> {
         self.with_database(None, |connection| {
             let transaction = connection.unchecked_transaction().map_err(sql_error)?;
-            collect_unreferenced_versions_on(&transaction)?;
+            collect_unreferenced_versions_on(validate_collection_on(&transaction)?)?;
             transaction.commit().map_err(sql_error)
         })
     }
@@ -2062,25 +2085,9 @@ fn latest_durable_history(
     identity: CacheIdentity,
     path: &Path,
 ) -> Result<Option<StoredMetadata>, String> {
-    // Warm reuse can be unsafe even for valid collected facts (for example,
-    // Codex EOF without a newline). Preserve the latest published generation.
-    let version: Option<(i64, i64)> = connection
-        .query_row(
-            "SELECT s.id,v.generation FROM mc_sources s JOIN mc_versions v ON v.source_id=s.id
-         WHERE s.namespace=?1 AND s.scope=?2 AND s.path=?3 AND v.generation<=s.generation
-         ORDER BY v.generation DESC LIMIT 1",
-            params![
-                identity.namespace,
-                identity.scope.as_slice(),
-                encode_path(path)?
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error)?;
-    version
-        .map(|(id, generation)| read_version(connection, id, generation))
-        .transpose()
+    // The current pointer is authoritative: never fall back to an older
+    // surviving header when the latest durable generation is missing.
+    read_metadata(connection, identity, path)
 }
 
 #[cfg(test)]
@@ -3185,9 +3192,13 @@ fn read_observed_history(
     Ok(stored)
 }
 
-/// Caller owns the scope-publication transaction; a GC failure rolls back the
-/// scope pointer and its source references together.
-pub(crate) fn collect_unreferenced_versions_on(connection: &Connection) -> Result<(), String> {
+/// Caller retains the transaction that validated these headers. Scope
+/// retirement may remove old references, but cannot add unvalidated headers.
+/// A GC failure rolls back the scope pointer and its source references together.
+pub(crate) fn collect_unreferenced_versions_on(
+    validated: ValidatedRequiredHeaders<'_, '_>,
+) -> Result<(), String> {
+    let connection = validated.0;
     if connection.is_autocommit() {
         return Err("source message cache collection requires a scope transaction".to_string());
     }
@@ -3255,7 +3266,8 @@ pub(crate) fn collect_unreferenced_versions_on(connection: &Connection) -> Resul
             "SELECT source_id,generation FROM mc_rows ORDER BY source_id,generation LIMIT 1",
             "SELECT generation FROM mc_rows WHERE source_id=?1 AND generation>?2 ORDER BY generation LIMIT 1",
             "SELECT source_id,generation FROM mc_rows WHERE source_id>?1 ORDER BY source_id,generation LIMIT 1",
-            "SELECT max(row_count) FROM mc_generation_storage WHERE source_id=?1 AND row_generation=?2",
+            "SELECT bound, EXISTS(SELECT 1 FROM mc_rows WHERE source_id=?1 AND generation=?2 AND ordinal>=bound)
+             FROM (SELECT max(row_count) AS bound FROM mc_generation_storage WHERE source_id=?1 AND row_generation=?2)",
             "DELETE FROM mc_rows WHERE source_id=?1 AND generation=?2 AND ordinal>=?3",
             "DELETE FROM mc_rows WHERE source_id=?1 AND generation=?2",
         ),
@@ -3263,7 +3275,8 @@ pub(crate) fn collect_unreferenced_versions_on(connection: &Connection) -> Resul
             "SELECT source_id,generation FROM mc_codex_turn_ids ORDER BY source_id,generation LIMIT 1",
             "SELECT generation FROM mc_codex_turn_ids WHERE source_id=?1 AND generation>?2 ORDER BY generation LIMIT 1",
             "SELECT source_id,generation FROM mc_codex_turn_ids WHERE source_id>?1 ORDER BY source_id,generation LIMIT 1",
-            "SELECT max(generation) FROM mc_generation_storage WHERE source_id=?1 AND turn_generation=?2",
+            "SELECT bound, EXISTS(SELECT 1 FROM mc_codex_turn_ids WHERE source_id=?1 AND generation=?2 AND born_generation>bound)
+             FROM (SELECT max(generation) AS bound FROM mc_generation_storage WHERE source_id=?1 AND turn_generation=?2)",
             "DELETE FROM mc_codex_turn_ids WHERE source_id=?1 AND generation=?2 AND born_generation>?3",
             "DELETE FROM mc_codex_turn_ids WHERE source_id=?1 AND generation=?2",
         ),
@@ -3279,11 +3292,13 @@ pub(crate) fn collect_unreferenced_versions_on(connection: &Connection) -> Resul
         };
         let mut stream = first.query_row([], read_stream).optional().map_err(sql_error)?;
         while let Some((source_id, generation)) = stream {
-            let bound: Option<i64> = surviving_bound
-                .query_row(params![source_id, generation], |row| row.get(0))
+            let (bound, has_suffix): (Option<i64>, bool) = surviving_bound
+                .query_row(params![source_id, generation], |row| Ok((row.get(0)?, row.get(1)?)))
                 .map_err(sql_error)?;
             if let Some(bound) = bound {
-                delete_suffix.execute(params![source_id, generation, bound]).map_err(sql_error)?;
+                if has_suffix {
+                    delete_suffix.execute(params![source_id, generation, bound]).map_err(sql_error)?;
+                }
             } else {
                 delete_stream.execute(params![source_id, generation]).map_err(sql_error)?;
             }
@@ -3381,6 +3396,55 @@ pub(crate) fn reconcile_missing_sources_on(
     Ok(())
 }
 
+pub(crate) struct ValidatedRequiredHeaders<'tx, 'db>(&'tx rusqlite::Transaction<'db>);
+
+pub(crate) fn validate_collection_on<'tx, 'db>(
+    transaction: &'tx rusqlite::Transaction<'db>,
+) -> Result<ValidatedRequiredHeaders<'tx, 'db>, String> {
+    validate_required_headers_on(transaction)?;
+    Ok(ValidatedRequiredHeaders(transaction))
+}
+
+/// Published source pointers, migration pins and completed scopes require
+/// headers. An invalid unfinished candidate must not poison last-good readers.
+pub(crate) fn validate_required_headers_on(connection: &Connection) -> Result<(), String> {
+    let invalid: bool = connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM mc_sources s
+            WHERE typeof(s.namespace)!='text' OR typeof(s.scope)!='blob' OR length(s.scope)!=32
+            OR typeof(s.path)!='blob' OR typeof(s.generation)!='integer'
+            OR s.generation<0 OR (s.generation=0 AND s.active!=0)
+            OR (s.generation>0 AND NOT EXISTS(SELECT 1 FROM mc_versions v WHERE v.source_id=s.id AND v.generation=s.generation))
+         ) OR EXISTS(
+            SELECT 1 FROM mc_migration_versions m
+            WHERE NOT EXISTS(SELECT 1 FROM mc_versions v WHERE v.source_id=m.source_id AND v.generation=m.generation)
+         )",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    if invalid {
+        return Err("source message cache required metadata is invalid or missing".into());
+    }
+    let scopes: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='sq_scope_sources')",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    // Reuse the current-header proof above. CASE keeps SQLite from pushing the
+    // header lookup into both branches of the scope view before this comparison.
+    if scopes && connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sq_scope_sources q
+         JOIN sq_scope_generations g ON g.id=q.scope_generation
+         LEFT JOIN mc_sources s ON s.id=q.cache_source_id
+         WHERE g.complete=1 AND q.cache_source_id IS NOT NULL
+         AND CASE WHEN s.generation>0 AND q.cache_generation=s.generation THEN 0
+             ELSE NOT EXISTS(SELECT 1 FROM mc_versions v
+                 WHERE v.source_id=q.cache_source_id AND v.generation=q.cache_generation) END)",
+        [], |row| row.get::<_, bool>(0),
+    ).map_err(sql_error)? {
+        return Err("source message cache pinned version is missing".into());
+    }
+    Ok(())
+}
+
 /// Validate every stored generation in an already-open durable handle:
 /// payload hashes/codecs (frozen 3/4/5 via the shared decoder), row
 /// completeness, fingerprint/metadata bounds, retained digests, and Codex
@@ -3388,6 +3452,7 @@ pub(crate) fn reconcile_missing_sources_on(
 /// facts: every recorded version validates by its own recorded format.
 pub(crate) fn validate_durable_store_on(connection: &Connection) -> Result<(), String> {
     install_logical_views_on(connection)?;
+    validate_required_headers_on(connection)?;
     let mut statement = connection
         .prepare("SELECT source_id,generation FROM mc_versions ORDER BY source_id,generation")
         .map_err(sql_error)?;
@@ -3522,25 +3587,46 @@ pub(crate) fn validate_scope_metadata_on(
     connection: &Connection,
     scope_generation: i64,
 ) -> Result<(), String> {
-    let mut statement = connection
-        .prepare(
-            "SELECT s.path,q.path,q.cache_source_id,q.cache_generation
+    let prefetched: bool = connection.query_row(
+        "SELECT COALESCE((SELECT value FROM mc_meta WHERE key='schema_version'),0)=?1
+           AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mc_generation_storage')
+           AND EXISTS(SELECT 1 FROM pragma_table_info('mc_versions') WHERE name='pi_resume')",
+        [SCHEMA_VERSION], |row| row.get(0),
+    ).map_err(sql_error)?;
+    let query = if prefetched {
+        "SELECT s.namespace,s.scope,v.parser_version,v.format_version,v.fingerprint,v.resume,
+                v.message_count,v.retained_count,v.fallback_count,v.retained_digest,v.cacheable,v.codex_turn_count,v.codex_turn_digest,
+                (SELECT value FROM mc_meta WHERE key='schema_version'),
+                s.path,q.path,q.cache_source_id,q.cache_generation,
+                st.row_generation,st.row_count,st.fallback_timestamp,st.format_version,st.turn_generation,st.reference_digest,v.pi_resume
          FROM sq_scope_sources q LEFT JOIN mc_sources s ON s.id=q.cache_source_id
-         WHERE q.scope_generation=?1 AND q.kind IN ('cache','observed','observed-legacy')",
-        )
-        .map_err(sql_error)?;
+         LEFT JOIN mc_versions v ON v.source_id=q.cache_source_id AND v.generation=q.cache_generation
+         LEFT JOIN mc_generation_storage st ON st.source_id=q.cache_source_id AND st.generation=q.cache_generation
+         WHERE q.scope_generation=?1 AND q.kind IN ('cache','observed','observed-legacy')"
+    } else {
+        "SELECT s.namespace,s.scope,v.parser_version,v.format_version,v.fingerprint,v.resume,
+                v.message_count,v.retained_count,v.fallback_count,v.retained_digest,v.cacheable,v.codex_turn_count,v.codex_turn_digest,
+                (SELECT value FROM mc_meta WHERE key='schema_version'),
+                s.path,q.path,q.cache_source_id,q.cache_generation
+         FROM sq_scope_sources q LEFT JOIN mc_sources s ON s.id=q.cache_source_id
+         LEFT JOIN mc_versions v ON v.source_id=q.cache_source_id AND v.generation=q.cache_generation
+         WHERE q.scope_generation=?1 AND q.kind IN ('cache','observed','observed-legacy')"
+    };
+    let mut statement = connection.prepare(query).map_err(sql_error)?;
     let mut rows = statement.query([scope_generation]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
-        let source_path: Vec<u8> = row.get(0).map_err(sql_error)?;
-        let captured_path: Vec<u8> = row.get(1).map_err(sql_error)?;
+        let source_path: Vec<u8> = row.get(14).map_err(sql_error)?;
+        let captured_path: Vec<u8> = row.get(15).map_err(sql_error)?;
         if source_path != captured_path {
             return Err("pinned cache source descriptor does not match".into());
         }
         decode::<CachedPath>(&source_path)?;
-        read_version(
+        read_version_row(
             connection,
-            row.get(2).map_err(sql_error)?,
-            row.get(3).map_err(sql_error)?,
+            row.get(16).map_err(sql_error)?,
+            row.get(17).map_err(sql_error)?,
+            row,
+            prefetched,
         )?;
     }
     Ok(())
