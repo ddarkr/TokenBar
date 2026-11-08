@@ -101,6 +101,33 @@ fn missing_journal_creation_and_same_metadata_rewrite_invalidate() {
 }
 
 #[test]
+fn sampled_regions_detect_same_metadata_writes_without_changing_the_baseline() {
+    let home = TempDir::new().unwrap();
+    let context = context(home.path(), Default::default());
+    let path = context.resolve_client_path(ClientId::Omp).unwrap().join("project/large.jsonl");
+    let original = vec![b' '; 65_536];
+    write(&path, &original);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let baseline = capture_local_source_watch_manifest(&context, &options("omp")).unwrap();
+    for offset in [1024, 16_384, 32_768, 49_152, 64_512] {
+        let mut changed = original.clone();
+        changed[offset] = b'x';
+        fs::write(&path, &changed).unwrap();
+        fs::File::options().write(true).open(&path).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        let (paths, replacement) = changed_paths(baseline.verify_changes().unwrap());
+        assert_eq!(paths, vec![path.clone()]);
+        assert!(matches!(replacement.verify_changes().unwrap(), LocalSourceVerification::Unchanged));
+        assert!(baseline.check_known_sources().unwrap());
+        fs::write(&path, &original).unwrap();
+        fs::File::options().write(true).open(&path).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert!(matches!(baseline.verify_changes().unwrap(), LocalSourceVerification::Unchanged));
+        assert!(replacement.check_known_sources().unwrap());
+    }
+}
+
+#[test]
 fn dynamic_variant_relocation_and_absent_target_remain_owned() {
     let home = TempDir::new().unwrap();
     let context = context(home.path(), Default::default());
@@ -156,6 +183,153 @@ fn database_wal_changes_and_readable_empty_wal_equivalence() {
 }
 
 #[test]
+fn full_scan_targets_changed_database_pairs_and_keeps_both_observations() {
+    let home = TempDir::new().unwrap();
+    let context = context(home.path(), Default::default());
+    let database = context.resolve_client_path(ClientId::Zcode).unwrap();
+    let wal = suffix(&database, "-wal");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let producer = Connection::open(&database).unwrap();
+    producer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE usage(value INTEGER); INSERT INTO usage VALUES(1);").unwrap();
+    for mode in ["db", "wal", "both"] {
+        let baseline = capture_local_source_watch_manifest(&context, &options("zcode")).unwrap();
+        assert!(matches!(baseline.verify_changes().unwrap(), LocalSourceVerification::Unchanged));
+        let db_before = observe(&database, ProbeKind::Database).unwrap();
+        let wal_before = observe(&wal, ProbeKind::Wal).unwrap();
+        if mode != "db" {
+            producer.execute("INSERT INTO usage VALUES(2)", []).unwrap();
+        }
+        if mode != "wal" {
+            producer.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+        }
+        assert_eq!(observe(&database, ProbeKind::Database).unwrap() != db_before, mode != "wal");
+        assert_eq!(observe(&wal, ProbeKind::Wal).unwrap() != wal_before, mode != "db");
+        let (paths, replacement) = changed_paths(baseline.verify_changes().unwrap());
+        assert_eq!(paths, vec![database.clone()]);
+        assert!(matches!(replacement.verify_changes().unwrap(), LocalSourceVerification::Unchanged));
+        producer.execute("INSERT INTO usage VALUES(3)", []).unwrap();
+        assert!(replacement.check_known_sources().unwrap(), "late WAL change");
+        let (_, next) = changed_paths(replacement.verify_changes().unwrap());
+        producer.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+        assert!(next.check_known_sources().unwrap(), "late database change");
+    }
+    let other = home.path().join("other-input");
+    write(&other, b"data");
+    let baseline = capture_local_source_watch_manifest(&context, &options("zcode")).unwrap();
+    baseline.known.lock().unwrap().insert(&other, ProbeKind::File, true).unwrap();
+    fs::remove_file(&other).unwrap();
+    producer.execute("INSERT INTO usage VALUES(4)", []).unwrap();
+    assert!(matches!(baseline.verify_changes().unwrap(), LocalSourceVerification::Rediscover));
+}
+
+#[test]
+fn hinted_database_pairs_preserve_pre_ingestion_observations() {
+    let home = TempDir::new().unwrap();
+    let context = context(home.path(), Default::default());
+    let database = context.resolve_client_path(ClientId::Zcode).unwrap();
+    let wal = suffix(&database, "-wal");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let producer = Connection::open(&database).unwrap();
+    producer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE usage(value INTEGER); INSERT INTO usage VALUES(1);").unwrap();
+    let hint = |paths: &[&Path]| paths.iter().map(|path| {
+        reqwest::Url::from_file_path(path).unwrap().to_string()
+    }).collect::<Vec<_>>();
+    for hinted in [vec![database.as_path()], vec![wal.as_path()], vec![database.as_path(), wal.as_path()]] {
+        let baseline = capture_local_source_watch_manifest(&context, &options("zcode")).unwrap();
+        assert!(matches!(
+            baseline.verify_hinted_changes(context.home_dir(), &hint(&hinted)).unwrap(),
+            LocalSourceVerification::Rediscover
+        ));
+        producer.execute("INSERT INTO usage VALUES(2)", []).unwrap();
+        let (paths, replacement) = changed_paths(
+            baseline.verify_hinted_changes(context.home_dir(), &hint(&hinted)).unwrap(),
+        );
+        assert_eq!(paths, vec![database.clone()]);
+        assert!(!replacement.check_known_sources().unwrap());
+        producer.execute("INSERT INTO usage VALUES(3)", []).unwrap();
+        assert!(replacement.check_known_sources().unwrap());
+    }
+    // A main-file update also qualifies, even when the WAL itself is unchanged.
+    let baseline = capture_local_source_watch_manifest(&context, &options("zcode")).unwrap();
+    producer.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+    let (paths, replacement) = changed_paths(
+        baseline.verify_hinted_changes(context.home_dir(), &hint(&[database.as_path()])).unwrap(),
+    );
+    assert_eq!(paths, vec![database.clone()]);
+    assert!(!replacement.check_known_sources().unwrap());
+    producer.execute("INSERT INTO usage VALUES(4)", []).unwrap();
+    producer.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+    assert!(replacement.check_known_sources().unwrap());
+}
+
+#[test]
+fn hinted_database_pair_rediscovers_wal_topology_changes() {
+    let home = TempDir::new().unwrap();
+    let context = context(home.path(), Default::default());
+    let database = context.resolve_client_path(ClientId::Zcode).unwrap();
+    let wal = suffix(&database, "-wal");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let producer = Connection::open(&database).unwrap();
+    producer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE usage(value INTEGER); INSERT INTO usage VALUES(1);").unwrap();
+    let hint = vec![reqwest::Url::from_file_path(&database).unwrap().to_string()];
+    let baseline = capture_local_source_watch_manifest(&context, &options("zcode")).unwrap();
+    let saved = suffix(&wal, ".saved");
+    fs::rename(&wal, &saved).unwrap();
+    fs::copy(&saved, &wal).unwrap();
+    assert!(matches!(
+        baseline.verify_hinted_changes(context.home_dir(), &hint).unwrap(),
+        LocalSourceVerification::Rediscover
+    ));
+    assert!(matches!(baseline.verify_changes().unwrap(), LocalSourceVerification::Rediscover));
+    fs::remove_file(&wal).unwrap();
+    assert!(matches!(
+        baseline.verify_hinted_changes(context.home_dir(), &hint).unwrap(),
+        LocalSourceVerification::Rediscover
+    ));
+    assert!(matches!(baseline.verify_changes().unwrap(), LocalSourceVerification::Rediscover));
+    fs::rename(&saved, &wal).unwrap();
+    drop(producer);
+    let absent = capture_local_source_watch_manifest(&context, &options("zcode")).unwrap();
+    fs::write(&wal, b"").unwrap();
+    assert!(matches!(
+        absent.verify_hinted_changes(context.home_dir(), &hint).unwrap(),
+        LocalSourceVerification::Rediscover
+    ));
+    assert!(matches!(absent.verify_changes().unwrap(), LocalSourceVerification::Unchanged));
+    let empty_wal = capture_local_source_watch_manifest(&context, &options("zcode")).unwrap();
+    fs::remove_file(&wal).unwrap();
+    assert!(matches!(
+        empty_wal.verify_hinted_changes(context.home_dir(), &hint).unwrap(),
+        LocalSourceVerification::Rediscover
+    ));
+    assert!(matches!(empty_wal.verify_changes().unwrap(), LocalSourceVerification::Unchanged));
+    let producer = Connection::open(&database).unwrap();
+    producer.execute_batch("PRAGMA wal_autocheckpoint=0; INSERT INTO usage VALUES(2);").unwrap();
+    assert!(matches!(
+        absent.verify_hinted_changes(context.home_dir(), &hint).unwrap(),
+        LocalSourceVerification::Rediscover
+    ));
+    assert!(matches!(absent.verify_changes().unwrap(), LocalSourceVerification::Rediscover));
+}
+
+#[test]
+fn sqlite_lookalike_known_file_remains_a_file_hint() {
+    let home = TempDir::new().unwrap();
+    let context = context(home.path(), Default::default());
+    let path = home.path().join("ordinary.db-wal");
+    write(&path, b"before");
+    let baseline = capture_local_source_watch_manifest(&context, &options("jcode")).unwrap();
+    baseline.known.lock().unwrap().insert(&path, ProbeKind::File, true).unwrap();
+    fs::write(&path, b"after").unwrap();
+    let hint = vec![reqwest::Url::from_file_path(&path).unwrap().to_string()];
+    let (paths, replacement) = changed_paths(
+        baseline.verify_hinted_changes(context.home_dir(), &hint).unwrap(),
+    );
+    assert_eq!(paths, vec![path]);
+    assert!(!replacement.check_known_sources().unwrap());
+}
+
+#[test]
 fn opencode_directories_do_not_block_database_watch_capture() {
     let home = TempDir::new().unwrap();
     let context = context(home.path(), Default::default());
@@ -204,6 +378,18 @@ fn sqlite_watch_sampling_accepts_symlinked_database_and_wal() {
     symlink(suffix(&database, "-wal"), suffix(&alias, "-wal")).unwrap();
     let baseline = capture_local_source_watch_manifest(&context, &options("opencode")).unwrap();
     assert!(owns(&baseline, &database));
+    for sidecar in [suffix(&database, "-shm"), suffix(&alias, "-shm")] {
+        assert!(baseline.policy_scopes().iter().any(|scope| {
+            scope.path == sidecar && !scope.is_directory
+                && scope.policy == LocalSourceWatchPolicy::SqliteSharedMemory
+        }));
+    }
+    for input in [&database, &alias, &suffix(&database, "-wal"), &suffix(&alias, "-wal")] {
+        assert!(baseline.policy_scopes().iter().any(|scope| {
+            scope.path == *input && !scope.is_directory
+                && scope.policy == LocalSourceWatchPolicy::SqliteInput
+        }));
+    }
     assert!(!baseline.check_known_sources().unwrap());
     producer.execute("INSERT INTO usage VALUES(2)", []).unwrap();
     assert!(baseline.check_known_sources().unwrap());
@@ -660,7 +846,7 @@ fn omp_policy_comes_from_selected_scan_tasks() {
     assert!(manifest
         .policy_scopes()
         .iter()
-        .any(|scope| scope.path == root && scope.is_directory && scope.jsonl_only));
+        .any(|scope| scope.path == root && scope.is_directory && scope.policy == LocalSourceWatchPolicy::JsonlOnly));
     let mut settings = scanner::ScannerSettings::default();
     settings
         .extra_scan_paths
@@ -674,7 +860,7 @@ fn omp_policy_comes_from_selected_scan_tasks() {
     assert!(mixed
         .policy_scopes()
         .iter()
-        .any(|scope| scope.path == root && !scope.jsonl_only));
+        .any(|scope| scope.path == root && scope.policy == LocalSourceWatchPolicy::Unrestricted));
 }
 
 #[cfg(unix)]
@@ -690,7 +876,7 @@ fn omp_policy_preserves_non_jsonl_symlink_target_changes() {
     let manifest = capture_local_source_watch_manifest(&context, &options("omp")).unwrap();
     assert!(
         manifest.policy_scopes().iter().any(|scope| {
-            !scope.jsonl_only
+            scope.policy == LocalSourceWatchPolicy::Unrestricted
                 && (scope.path == target || (scope.is_directory && target.starts_with(&scope.path)))
         }),
         "events for an admitted source's physical target must not be suppressed"
@@ -738,7 +924,7 @@ fn omp_policy_preserves_cross_root_symlink_target_changes() {
     let manifest = capture_local_source_watch_manifest(&context, &options("omp")).unwrap();
     assert!(
         manifest.policy_scopes().iter().any(|scope| {
-            !scope.jsonl_only
+            scope.policy == LocalSourceWatchPolicy::Unrestricted
                 && (scope.path == target || (scope.is_directory && target.starts_with(&scope.path)))
         }),
         "the physical target's events must not be suppressed"
@@ -746,14 +932,14 @@ fn omp_policy_preserves_cross_root_symlink_target_changes() {
     let aliased_event = directory_alias.join("usage.bin");
     assert!(
         manifest.policy_scopes().iter().any(|scope| {
-            !scope.jsonl_only
+            scope.policy == LocalSourceWatchPolicy::Unrestricted
                 && (scope.path == aliased_event
                     || (scope.is_directory && aliased_event.starts_with(&scope.path)))
         }),
         "a selected directory alias must not suppress its target's events"
     );
     assert!(manifest.policy_scopes().iter().any(|scope| {
-        scope.path == unrelated_root && scope.is_directory && scope.jsonl_only
+        scope.path == unrelated_root && scope.is_directory && scope.policy == LocalSourceWatchPolicy::JsonlOnly
     }));
     assert!(!manifest.check_known_sources().unwrap());
     write(
@@ -784,10 +970,11 @@ fn omp_policy_preserves_other_producer_and_dependency_aliases() {
             let root = if directory_alias { &declared } else { &physical };
             let mut settings = scanner::ScannerSettings::default();
             settings.extra_scan_paths.insert("omp".into(), vec![root.clone()]);
+            settings.extra_scan_paths.insert("jcode".into(), vec![physical.clone()]);
             let context = context(&home, settings);
             let session = context.resolve_client_path(ClientId::Jcode).unwrap().join("session_one.json");
             fs::create_dir_all(session.parent().unwrap()).unwrap();
-            let target = physical.join("usage.bin");
+            let target = physical.join("usage.bin-shm");
             write(&target, b"{}");
             if dependency {
                 write(&session, b"{}");
@@ -804,12 +991,11 @@ fn omp_policy_preserves_other_producer_and_dependency_aliases() {
             };
             let manifest = capture_local_source_watch_manifest(&context, &options).unwrap();
             assert!(owns(&manifest, &target));
-            for event in [&target, &root.join("usage.bin")] {
+            for event in [&target, &root.join("usage.bin-shm")] {
                 assert!(manifest.policy_scopes().iter().any(|scope| {
-                    !scope.jsonl_only
-                        && (scope.path == *event
-                            || (scope.is_directory && event.starts_with(&scope.path)))
-                }), "admitted alias event suppressed: dependency={dependency}, directory_alias={directory_alias}, event={event:?}");
+                    scope.policy == LocalSourceWatchPolicy::Unrestricted
+                        && !scope.is_directory && scope.path == *event
+                }), "admitted SHM-named alias event suppressed: dependency={dependency}, directory_alias={directory_alias}, event={event:?}");
             }
             assert!(!manifest.check_known_sources().unwrap());
             write(&target, b"{\"changed\":true}");
@@ -869,10 +1055,8 @@ fn verify_changes_rediscovers_topology_new_delete_replace_and_wal() {
     producer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE usage(value INTEGER); INSERT INTO usage VALUES(1);").unwrap();
     let watched = capture_local_source_watch_manifest(&context, &options("zcode")).unwrap();
     producer.execute("INSERT INTO usage VALUES(2)", []).unwrap();
-    assert!(matches!(
-        watched.verify_changes().unwrap(),
-        LocalSourceVerification::Rediscover
-    ));
+    let (paths, _) = changed_paths(watched.verify_changes().unwrap());
+    assert_eq!(paths, vec![database]);
 }
 
 #[test]
@@ -1194,7 +1378,102 @@ fn pi_family_row(id: &str, second: u32, input: i64) -> String {
 }
 
 #[test]
+fn unchanged_hermes_rows_keep_scope_when_empty_turn_storage_rotates() {
+    for mode in [crate::LocalUsageSelection::Report, crate::LocalUsageSelection::LocalClients] {
+        let home = TempDir::new().unwrap();
+        let context = context(home.path(), Default::default());
+        let path = context.resolve_client_path(ClientId::Hermes).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let source = Connection::open(&path).unwrap();
+        source.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE sessions(id TEXT PRIMARY KEY,model TEXT,billing_provider TEXT,
+               started_at REAL,message_count INTEGER,input_tokens INTEGER,output_tokens INTEGER,
+               cache_read_tokens INTEGER,cache_write_tokens INTEGER,reasoning_tokens INTEGER,
+               estimated_cost_usd REAL,actual_cost_usd REAL);
+             INSERT INTO sessions VALUES('session','claude-3-5-sonnet','anthropic',
+               1767225600,1,10,4,0,0,0,0,NULL);
+             CREATE TABLE runtime_state(value INTEGER);
+             INSERT INTO runtime_state VALUES(0);",
+        ).unwrap();
+        let opts = options("hermes");
+        let sync = |selection| crate::synchronize_local_usage(&context, opts.clone(), selection).unwrap();
+        sync(mode);
+        let baseline = sync(mode);
+        let rows = serde_json::to_value(incremental_rows(&baseline)).unwrap();
+        assert_eq!(incremental_rows(&baseline)[0].tokens.input, 10);
+        for _ in 0..2 {
+            source.execute("UPDATE runtime_state SET value=value+1", []).unwrap();
+            if mode == crate::LocalUsageSelection::Report {
+                sync(crate::LocalUsageSelection::LocalClients);
+            }
+            let unchanged = sync(mode);
+            assert_eq!(unchanged.generation(), baseline.generation(), "{mode:?}");
+            assert_eq!(serde_json::to_value(incremental_rows(&unchanged)).unwrap(), rows);
+        }
+        source.execute("UPDATE sessions SET input_tokens=20", []).unwrap();
+        let changed = sync(mode);
+        assert_ne!(changed.generation(), baseline.generation());
+        assert_eq!(incremental_rows(&changed)[0].tokens.input, 20);
+    }
+}
+
+#[test]
+fn usage_free_pi_append_preserves_published_duplicate_authority() {
+    use std::io::Write;
+    for targeted in [false, true] {
+        let home = TempDir::new().unwrap();
+        let context = context(home.path(), Default::default());
+        let directory = context.resolve_client_path(ClientId::Omp).unwrap().join("project");
+        let path = directory.join("a.jsonl");
+        write(&path, (pi_family_header().to_owned() + &pi_family_row("shared", 1, 10)).as_bytes());
+        write(&directory.join("z.jsonl"), (pi_family_header().to_owned() + &pi_family_row("shared", 1, 41)).as_bytes());
+        let opts = options("omp");
+        let mode = crate::LocalUsageSelection::Report;
+        crate::synchronize_local_usage(&context, opts.clone(), mode).unwrap();
+        let baseline = crate::synchronize_local_usage(&context, opts.clone(), mode).unwrap();
+        assert_eq!(incremental_rows(&baseline).iter().map(|row| row.tokens.input).collect::<Vec<_>>(), vec![10]);
+        let sync = |previous: &crate::LocalUsageSnapshot| {
+            if targeted {
+                crate::try_synchronize_local_usage_sources(
+                    &context, opts.clone(), mode, previous, std::slice::from_ref(&path),
+                ).unwrap().unwrap()
+            } else {
+                crate::synchronize_local_usage(&context, opts.clone(), mode).unwrap()
+            }
+        };
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(
+            (serde_json::json!({"type":"message","id":"user","timestamp":"2026-01-01T00:00:02Z",
+                "message":{"role":"user","content":"hello"}}).to_string() + "\n").as_bytes(),
+        ).unwrap();
+        let unchanged = sync(&baseline);
+        assert_eq!(incremental_rows(&unchanged).iter().map(|row| row.tokens.input).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(unchanged.generation(), baseline.generation());
+        fs::OpenOptions::new().append(true).open(&path).unwrap()
+            .write_all(pi_family_row("second", 3, 20).as_bytes()).unwrap();
+        let changed = sync(&unchanged);
+        let mut inputs = incremental_rows(&changed).iter().map(|row| row.tokens.input).collect::<Vec<_>>();
+        inputs.sort_unstable();
+        assert_eq!(inputs, vec![20, 41]);
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(
+            (serde_json::json!({"type":"message","id":"another-user","timestamp":"2026-01-01T00:00:04Z",
+                "message":{"role":"user","content":"hello again"}}).to_string() + "\n").as_bytes(),
+        ).unwrap();
+        let unchanged = sync(&changed);
+        let mut inputs = incremental_rows(&unchanged).iter().map(|row| row.tokens.input).collect::<Vec<_>>();
+        inputs.sort_unstable();
+        assert_eq!(inputs, vec![20, 41], "cursor-only parsing must not promote a cold duplicate");
+        assert_eq!(unchanged.generation(), changed.generation());
+        let warm = crate::synchronize_local_usage(&context, opts.clone(), mode).unwrap();
+        let mut inputs = incremental_rows(&warm).iter().map(|row| row.tokens.input).collect::<Vec<_>>();
+        inputs.sort_unstable();
+        assert_eq!(inputs, vec![10, 20]);
+    }
+}
+
+#[test]
 fn usage_free_appends_keep_settled_scope_for_full_and_targeted_sync() {
+    use bincode::Options;
     use std::io::Write;
     for targeted in [false, true] {
         for mode in [crate::LocalUsageSelection::Report, crate::LocalUsageSelection::LocalClients] {
@@ -1203,6 +1482,8 @@ fn usage_free_appends_keep_settled_scope_for_full_and_targeted_sync() {
             let path = context.resolve_client_path(ClientId::Omp).unwrap()
                 .join("project/session.jsonl");
             write(&path, (pi_family_header().to_owned() + &pi_family_row("first", 1, 10)).as_bytes());
+            let untouched = path.with_file_name("untouched.jsonl");
+            write(&untouched, (pi_family_header().to_owned() + &pi_family_row("untouched", 1, 41)).as_bytes());
             let opts = options("omp");
             let cache = crate::message_cache::SourceMessageCache::open_from_root(Some(context.usage_dir()));
             let identity = crate::message_cache::CacheIdentity::for_client(ClientId::Omp);
@@ -1225,19 +1506,19 @@ fn usage_free_appends_keep_settled_scope_for_full_and_targeted_sync() {
                 "type":"message", "id":id, "timestamp":"2026-01-01T00:00:02Z",
                 "message":{"role":"user","content":"hello"}
             }).to_string() + "\n";
-            // The first miss can legitimately change Report's warm/cold phase.
-            append(&user("settle"));
-            snapshot = sync(&snapshot);
             let baseline_generation = snapshot.generation();
             let baseline_rows = incremental_rows(&snapshot);
-            assert_eq!(baseline_rows.iter().map(|row| row.tokens.input).collect::<Vec<_>>(), vec![10]);
+            let mut inputs = baseline_rows.iter().map(|row| row.tokens.input).collect::<Vec<_>>();
+            inputs.sort_unstable();
+            assert_eq!(inputs, vec![10, 41]);
             let baseline_rows = serde_json::to_value(baseline_rows).unwrap();
             let db = Connection::open(context.usage_dir().join("source-message-cache.sqlite3")).unwrap();
             let pinned: i64 = db.query_row(
-                "SELECT cache_generation FROM sq_scope_sources WHERE scope_generation=?1 AND kind='cache' AND lane='omp'",
-                [baseline_generation], |row| row.get(0),
+                "SELECT cache_generation FROM sq_scope_sources WHERE scope_generation=?1 AND kind='cache' AND lane='omp' AND path=?2",
+                rusqlite::params![baseline_generation, bincode::options().serialize(&crate::message_cache::CachedPath::from_path(&path)).unwrap()], |row| row.get(0),
             ).unwrap();
             let mut latest = cache.metadata(identity, &path).unwrap().unwrap().generation;
+            db.execute_batch("CREATE TRIGGER reject_usage_free_pins BEFORE INSERT ON sq_scope_source_pins BEGIN SELECT RAISE(ABORT,'usage-free descriptor copy'); END;").unwrap();
             for id in ["user-one", "user-two"] {
                 append(&user(id));
                 snapshot = sync(&snapshot);
@@ -1248,15 +1529,18 @@ fn usage_free_appends_keep_settled_scope_for_full_and_targeted_sync() {
                 assert_eq!(metadata.pi_incremental.as_ref().unwrap().consumed_offset, metadata.fingerprint.size);
                 latest = metadata.generation;
                 let still_pinned: i64 = db.query_row(
-                    "SELECT cache_generation FROM sq_scope_sources WHERE scope_generation=?1 AND kind='cache' AND lane='omp'",
-                    [snapshot.generation()], |row| row.get(0),
+                    "SELECT cache_generation FROM sq_scope_sources WHERE scope_generation=?1 AND kind='cache' AND lane='omp' AND path=?2",
+                    rusqlite::params![snapshot.generation(), bincode::options().serialize(&crate::message_cache::CachedPath::from_path(&path)).unwrap()], |row| row.get(0),
                 ).unwrap();
                 assert_eq!(still_pinned, pinned);
             }
+            db.execute_batch("DROP TRIGGER reject_usage_free_pins").unwrap();
             append(&pi_family_row("second", 3, 20));
             let changed = sync(&snapshot);
             assert_ne!(changed.generation(), baseline_generation);
-            assert_eq!(incremental_rows(&changed).iter().map(|row| row.tokens.input).collect::<Vec<_>>(), vec![10, 20]);
+            let mut inputs = incremental_rows(&changed).iter().map(|row| row.tokens.input).collect::<Vec<_>>();
+            inputs.sort_unstable();
+            assert_eq!(inputs, vec![10, 20, 41]);
         }
     }
 }
@@ -1468,6 +1752,11 @@ fn targeted_pi_family_matches_full_ingestion() {
                     false,
                 );
                 assert_eq!(rows.len(), 2, "partial trailing records add no facts");
+                assert_eq!(
+                    pi_family_common_input(&rows),
+                    if mode == crate::LocalUsageSelection::Report { 30 } else { 10 },
+                    "partial trailing records must preserve published duplicate authority",
+                );
                 let completed = appended + &pi_family_row("completed", 3, 40);
                 let rows = pi_family_targeted_step(
                     &contexts,
@@ -1768,8 +2057,9 @@ fn pi_family_empty_cache_detects_unsampled_same_metadata_changes() {
                 sample,
                 "the correction must preserve sampled metadata and bytes",
             );
-            let updated =
-                crate::synchronize_local_usage(&context, options(client.as_str()), mode).unwrap();
+            let (_, updated) =
+                crate::synchronize_local_usage_with_manifest(&context, options(client.as_str()), mode)
+                    .unwrap();
             let rows = incremental_rows(&updated);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].tokens.input, 55);
@@ -1796,7 +2086,7 @@ fn combined_scan_preserves_late_nested_discovery_and_claude_aliases() {
             clients: Some(vec!["claude".into(), "codex".into()]),
             ..Default::default()
         };
-        let (_manifest, scan) = prepare_local_source_watch_manifest(&context, &options).unwrap();
+        let (manifest, scan) = prepare_local_source_watch_manifest(&context, &options).unwrap();
         let late = root.join("new/nested/late.jsonl");
         write(&late, incremental_claude_row("late", 20).as_bytes());
         let (old, _) = crate::ingest_local_usage_with_scan(
@@ -1805,7 +2095,7 @@ fn combined_scan_preserves_late_nested_discovery_and_claude_aliases() {
             None,
             mode,
             false,
-            Some(scan),
+            Some((scan, &manifest)),
         )
         .unwrap();
         // LocalClients intentionally performs a later Claude-only ownership scan.
@@ -1832,6 +2122,68 @@ fn combined_scan_preserves_late_nested_discovery_and_claude_aliases() {
         };
         assert_eq!(sum(&combined), 30);
         assert_eq!(sum(&full), 30);
+    }
+}
+
+#[test]
+fn combined_pi_scan_preserves_late_changes() {
+    for client in [ClientId::Pi, ClientId::Kimchi, ClientId::Senpi, ClientId::Omp] {
+        for mode in [crate::LocalUsageSelection::Report, crate::LocalUsageSelection::LocalClients] {
+            let home = TempDir::new().unwrap();
+            let context = context(home.path(), Default::default());
+            let source = context.resolve_client_path(client).unwrap().join("project/live.jsonl");
+            let options = options(client.as_str());
+            let initial = pi_family_header().to_owned() + &pi_family_row("one", 1, 10);
+            write(&source, initial.as_bytes());
+            let total = |snapshot: &crate::LocalUsageSnapshot| {
+                incremental_rows(snapshot).iter().map(|row| row.tokens.input).sum::<i64>()
+            };
+            let (_, first) =
+                crate::synchronize_local_usage_with_manifest(&context, options.clone(), mode).unwrap();
+            assert_eq!(total(&first), 10);
+            let (_, warm) =
+                crate::synchronize_local_usage_with_manifest(&context, options.clone(), mode).unwrap();
+            assert_eq!(total(&warm), 10);
+
+            let capture = |scan, manifest: &LocalSourceWatchManifest| {
+                crate::ingest_local_usage_with_scan(
+                    &context, options.clients.as_ref().unwrap(), None, mode, false,
+                    Some((scan, manifest)),
+                ).unwrap().0
+            };
+            let (manifest, scan) = prepare_local_source_watch_manifest(&context, &options).unwrap();
+            let appended = initial + &pi_family_row("two", 2, 20);
+            fs::write(&source, &appended).unwrap();
+            assert_eq!(total(&capture(scan, &manifest)), 30);
+            assert!(manifest.check_known_sources().unwrap());
+
+            let (manifest, scan) = prepare_local_source_watch_manifest(&context, &options).unwrap();
+            let modified = fs::metadata(&source).unwrap().modified().unwrap();
+            let rewritten = pi_family_header().to_owned()
+                + &pi_family_row("one", 1, 40) + &pi_family_row("two", 2, 20);
+            assert_eq!(rewritten.len(), appended.len());
+            fs::write(&source, &rewritten).unwrap();
+            fs::File::options().write(true).open(&source).unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+            // An in-flight snapshot may use either verified observation, but
+            // the pre-ingestion manifest must not swallow the later correction.
+            assert!(matches!(total(&capture(scan, &manifest)), 30 | 60));
+            assert!(manifest.check_known_sources().unwrap());
+            let (_, corrected) =
+                crate::synchronize_local_usage_with_manifest(&context, options.clone(), mode).unwrap();
+            assert_eq!(total(&corrected), 60);
+
+            let (manifest, scan) = prepare_local_source_watch_manifest(&context, &options).unwrap();
+            let replacement = source.with_extension("replacement");
+            let replaced = rewritten.replace("\"input\":40", "\"input\":70")
+                .replace("\"totalTokens\":45", "\"totalTokens\":75");
+            assert_eq!(replaced.len(), rewritten.len());
+            fs::write(&replacement, replaced).unwrap();
+            fs::File::options().write(true).open(&replacement).unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+            fs::rename(&replacement, &source).unwrap();
+            assert_eq!(total(&capture(scan, &manifest)), 90);
+        }
     }
 }
 

@@ -223,6 +223,90 @@ final class LocalSourceHints {
                && policyHint("/fixture/omp/link", UInt32(kFSEventStreamEventFlagItemIsSymlink | kFSEventStreamEventFlagItemCreated))?.topology == true
                && policyHint("/fixture/omp/cache.bin", UInt32(kFSEventStreamEventFlagMustScanSubDirs))?.topology == true,
                "overlapping permissive producers and ambiguous events remain authoritative")
+        let broad = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp", isDirectory: true)
+        let shm = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db-shm", isDirectory: false, policy: "sqliteSharedMemory")
+        let alias = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/alias/usage.db-shm", isDirectory: false, policy: "sqliteSharedMemory")
+        func shmFilter(_ scopes: [LocalSourceWatchPolicyScope]) -> Filter {
+            Filter(LocalSourceWatchManifest(roots: [policyRoot], ignoredFileURLs: [], policyScopes: scopes))
+        }
+        func shmHint(_ filter: Filter, _ path: String, _ flags: UInt32) -> Hint? {
+            filter.hint(for: NativePath(path)!, flags: flags)
+        }
+        let shmPath = "/fixture/omp/usage.db-shm"
+        let aliasPath = "/fixture/omp/alias/usage.db-shm"
+        let shmOnly = shmFilter([broad, shm, alias])
+        expect(shmHint(shmOnly, shmPath, modified) == nil
+               && shmHint(shmOnly, aliasPath, modified) == nil
+               && shmHint(shmOnly, "/fixture/omp/usage.db", modified) != nil
+               && shmHint(shmOnly, "/fixture/omp/usage.db-wal", modified) != nil
+               && shmHint(shmOnly, "/fixture/omp/other/usage.db-shm", modified) != nil,
+               "only exact declared SHM mutations are suppressed, including declared aliases")
+        let removed = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsFile)
+        expect(shmHint(shmOnly, shmPath, createFile)?.topology == true
+               && shmHint(shmOnly, shmPath, removed)?.topology == true
+               && shmHint(shmOnly, shmPath, renamed)?.topology == true
+               && shmHint(shmOnly, shmPath, created)?.topology == true
+               && shmHint(shmOnly, shmPath, modified | 0x80000000)?.topology == true
+               && shmHint(shmOnly, shmPath, UInt32(kFSEventStreamEventFlagMustScanSubDirs))?.topology == true,
+               "SHM structural, ambiguous and overflow events remain authoritative")
+        let restrictedShm = shmFilter([restricted, shm])
+        expect(shmHint(restrictedShm, shmPath, createFile)?.topology == true
+               && shmHint(restrictedShm, shmPath, removed)?.topology == true
+               && shmHint(shmOnly, shmPath, UInt32(kFSEventStreamEventFlagItemIsSymlink | kFSEventStreamEventFlagItemModified))?.topology == true
+               && shmHint(shmOnly, shmPath, UInt32(kFSEventStreamEventFlagRootChanged))?.topology == true
+               && shmHint(shmOnly, shmPath, 0) != nil,
+               "restrictive overlap, symlinks, root changes and coarse events stay authoritative")
+        let exactInput = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db-shm", isDirectory: false)
+        let exactAlias = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/alias/usage.db-shm", isDirectory: false)
+        let unknown = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db-shm", isDirectory: false, policy: "futurePolicy")
+        expect(shmHint(shmFilter([broad, shm, exactInput]), shmPath, modified) != nil
+               && shmHint(shmFilter([broad, alias, exactAlias]), aliasPath, modified) != nil
+               && shmHint(shmFilter([broad, shm, unknown]), shmPath, modified) != nil,
+               "exact input, alias and unknown policies defeat SHM suppression")
+        let badDirectory = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db-shm", isDirectory: true, policy: "sqliteSharedMemory")
+        let badSuffix = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db", isDirectory: false, policy: "sqliteSharedMemory")
+        let badURL = LocalSourceWatchPolicyScope(pathURL: "not a file URL", isDirectory: false, policy: "sqliteSharedMemory")
+        expect(shmHint(shmFilter([restricted, shm, badDirectory]), shmPath, modified) != nil
+               && shmHint(shmFilter([restricted, shm, badSuffix]), shmPath, modified) != nil
+               && shmHint(shmFilter([restricted, shm, badURL]), shmPath, modified) != nil,
+               "malformed SHM declarations fail open even under restrictive scopes")
+        let db = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db", isDirectory: false, policy: "sqliteInput")
+        let wal = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db-wal", isDirectory: false, policy: "sqliteInput")
+        let dbAlias = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/alias/usage.db", isDirectory: false, policy: "sqliteInput")
+        let sqlite = shmFilter([restricted, db, wal, dbAlias])
+        let ownerChange: UInt32 = 0x14000
+        let dbPath = "/fixture/omp/usage.db"
+        let walPath = "/fixture/omp/usage.db-wal"
+        let dbAliasPath = "/fixture/omp/alias/usage.db"
+        for path in [dbPath, walPath, dbAliasPath] {
+            let result = shmHint(sqlite, path, ownerChange)
+            expect(result?.topology == false && result?.changedFileURLs == nil,
+                   "declared SQLite input metadata changes request unnamed verification")
+            expect(shmHint(sqlite, path, modified | ownerChange)?.changedFileURLs != nil,
+                   "SQLite content and metadata changes retain named evidence")
+            expect(shmHint(sqlite, path, createFile)?.topology == true
+                   && shmHint(sqlite, path, removed)?.topology == true
+                   && shmHint(sqlite, path, ownerChange | 0x80000000)?.topology == true,
+                   "SQLite input structural and unknown events require topology")
+        }
+        let generic = shmFilter([broad, db, wal])
+        expect(shmHint(generic, "/fixture/omp/other.db", ownerChange)?.changedFileURLs != nil,
+               "unrelated metadata remains named")
+        let inputAtShm = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db-shm", isDirectory: false, policy: "sqliteInput")
+        let both = shmFilter([restricted, shm, inputAtShm])
+        expect(shmHint(both, shmPath, ownerChange)?.topology == false
+               && shmHint(both, shmPath, ownerChange)?.changedFileURLs == nil
+               && shmHint(both, shmPath, modified)?.changedFileURLs != nil,
+               "SQLite input overrides SHM suppression")
+        let badInput = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db", isDirectory: true, policy: "sqliteInput")
+        let badInputURL = LocalSourceWatchPolicyScope(pathURL: "not a file URL", isDirectory: false, policy: "sqliteInput")
+        let unknownInput = LocalSourceWatchPolicyScope(pathURL: "file:///fixture/omp/usage.db", isDirectory: false, policy: "futurePolicy")
+        for bad in [badInput, badInputURL, unknownInput] {
+            let fallback = shmFilter([restricted, db, bad])
+            expect(shmHint(fallback, dbPath, ownerChange)?.changedFileURLs != nil
+                   && shmHint(fallback, "/fixture/omp/other.db", ownerChange)?.changedFileURLs != nil,
+                   "malformed and unknown policies fail open")
+        }
         resourceSelfTest(expect)
         expect(hint("/fixture/home/unrelated/file") == nil,
                "broad recovery anchor rejects unrelated home events")
@@ -444,6 +528,11 @@ final class LocalSourceHints {
         }
         let roots: [Root]
         let policyScopes: [PolicyScope]
+        // Declared sidecars keep structural hints even under jsonlOnly roots;
+        // exact input exceptions remove only ordinary-mutation suppression.
+        let sqliteInputs: Set<NativePath>
+        let sqliteSharedMemory: Set<NativePath>
+        let ignoredSharedMemory: Set<NativePath>
         let validPolicies: Bool
         let anchors: [NativePath]
         let ignored: Set<NativePath>
@@ -475,16 +564,35 @@ final class LocalSourceHints {
             }
             self.anchors = anchors
             var policyScopes: [PolicyScope] = []
+            var sqliteInputs: Set<NativePath> = []
+            var sqliteSharedMemory: Set<NativePath> = []
             var validPolicies = !manifest.policyScopes.isEmpty
             for scope in manifest.policyScopes {
                 guard let path = NativePath(fileURL: scope.pathURL) else {
                     validPolicies = false
                     continue
                 }
-                policyScopes.append(PolicyScope(path: path, isDirectory: scope.isDirectory,
-                                                jsonlOnly: scope.policy == "jsonlOnly"))
+                if scope.policy == "sqliteSharedMemory" {
+                    if scope.isDirectory || !path.bytes.suffix(4).elementsEqual("-shm".utf8) {
+                        validPolicies = false
+                    }
+                    sqliteSharedMemory.insert(path)
+                } else if scope.policy == "sqliteInput" {
+                    if scope.isDirectory { validPolicies = false }
+                    else { sqliteInputs.insert(path) }
+                } else {
+                    if scope.policy != nil && scope.policy != "jsonlOnly" { validPolicies = false }
+                    policyScopes.append(PolicyScope(path: path, isDirectory: scope.isDirectory,
+                                                    jsonlOnly: scope.policy == "jsonlOnly"))
+                }
             }
             self.policyScopes = policyScopes
+            self.sqliteInputs = sqliteInputs
+            self.sqliteSharedMemory = sqliteSharedMemory
+            var ignoredSharedMemory = sqliteSharedMemory
+            for scope in policyScopes { ignoredSharedMemory.remove(scope.path) }
+            ignoredSharedMemory.subtract(sqliteInputs)
+            self.ignoredSharedMemory = ignoredSharedMemory
             self.validPolicies = validPolicies
             self.unsupportedRoots = unsupportedRoots
             var ignored: Set<NativePath> = []
@@ -557,7 +665,17 @@ final class LocalSourceHints {
                         || ($0.anchor.contains(path) && path.contains($0.source))
                 }) ? Hint(topology: true) : nil
             }
-            if validPolicies, flags & ~allowedFlags == 0, flags & definiteChange != 0,
+            let structural = UInt32(kFSEventStreamEventFlagItemCreated
+                | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed
+                | kFSEventStreamEventFlagItemIsSymlink)
+            if validPolicies, flags & structural == 0, flags & definiteChange != 0,
+               flags & UInt32(kFSEventStreamEventFlagItemIsFile) != 0,
+               ignoredSharedMemory.contains(path),
+               String(bytes: path.bytes, encoding: .utf8) != nil {
+                return nil
+            }
+            if validPolicies, !sqliteSharedMemory.contains(path), !sqliteInputs.contains(path),
+               flags & ~allowedFlags == 0, flags & definiteChange != 0,
                flags & UInt32(kFSEventStreamEventFlagItemIsFile) != 0,
                String(bytes: path.bytes, encoding: .utf8) != nil,
                !path.bytes.suffix(6).elementsEqual(".jsonl".utf8) {
@@ -572,16 +690,21 @@ final class LocalSourceHints {
                 }
                 if covered && !unrestricted { return nil }
             }
-            let structural = UInt32(kFSEventStreamEventFlagItemCreated
-                | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed
-                | kFSEventStreamEventFlagItemIsSymlink)
             // Only a plain regular-file modification names evidence; created,
             // deleted, renamed, directory, and coarse-parent events stay
             // flag-only so Rust verifies authoritatively instead of trusting them.
             let namesFile = flags & UInt32(kFSEventStreamEventFlagItemIsFile) != 0
                 && flags & UInt32(kFSEventStreamEventFlagItemIsDir) == 0
                 && flags & structural == 0
+            let metadataFlags = UInt32(kFSEventStreamEventFlagItemInodeMetaMod
+                | kFSEventStreamEventFlagItemFinderInfoMod | kFSEventStreamEventFlagItemChangeOwner
+                | kFSEventStreamEventFlagItemXattrMod)
             func fileHint() -> Hint {
+                if validPolicies, namesFile, sqliteInputs.contains(path),
+                   flags & metadataFlags != 0,
+                   flags & ~(metadataFlags | UInt32(kFSEventStreamEventFlagItemIsFile)) == 0 {
+                    return Hint(topology: false)
+                }
                 guard namesFile, let url = Self.fileURLString(for: path) else { return Hint(topology: false) }
                 return Hint(topology: false, paths: [url])
             }

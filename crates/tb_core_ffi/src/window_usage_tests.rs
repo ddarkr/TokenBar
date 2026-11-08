@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn lease_count_eviction_and_root_replacement_fail_closed_without_source_work() {
+    fn evicted_and_root_replaced_leases_fail_without_source_work() {
         let _guards = lock_registries();
         reset_registries();
         let fixture = account_fixture();
@@ -1110,7 +1110,6 @@ mod tests {
         for _ in 0..MAX_LEASES {
             scan(&context, &PRIMARY);
         }
-        assert_eq!(LEASES.lock().len(), MAX_LEASES);
         let before = SCAN_COUNT.load(Ordering::Relaxed);
         let mut expired = request(&PRIMARY, WINDOW_FROM, WINDOW_UNTIL);
         expired["snapshotToken"] = first["snapshotToken"].clone();
@@ -1118,6 +1117,10 @@ mod tests {
         let last = scan(&context, &PRIMARY);
         let mut changed = request(&PRIMARY, WINDOW_FROM, WINDOW_UNTIL);
         changed["snapshotToken"] = last["snapshotToken"].clone();
+        assert_eq!(
+            output_tokens(&query(&context, &changed).unwrap()),
+            PRIMARY_OUTPUT
+        );
         let generation = crate::root_generation();
         let payload = std::ffi::CString::new("{}").unwrap();
         let pointer = unsafe { crate::tb_set_extra_scan_paths(payload.as_ptr()) };

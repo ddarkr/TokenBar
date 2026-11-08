@@ -123,7 +123,7 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
             SelectionMode::LocalClients,
         )
         .unwrap();
-    warm.seed_cache_descriptors().unwrap();
+    warm.seed_scope_sources().unwrap();
     let observer = query(root.path());
     let version = observer.data_version().unwrap();
     let rolled_back = rusqlite::Transaction::new_unchecked(
@@ -167,7 +167,7 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
     let promoted = query(root.path());
     let staged = promoted.begin_scope(root.path(), &context, &["amp".into()], None,
         SelectionMode::LocalClients).unwrap();
-    promoted.seed_cache_descriptors().unwrap();
+    promoted.seed_scope_sources().unwrap();
     let first = cache.metadata(CacheIdentity::for_client(ClientId::Amp), &paths[0])
         .unwrap().unwrap();
     promoted.register_cache(&paths[0], &first, "amp", 0, 0, false, false).unwrap();
@@ -200,7 +200,7 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
             SelectionMode::LocalClients,
         )
         .unwrap();
-    changed.seed_cache_descriptors().unwrap();
+    changed.seed_scope_sources().unwrap();
     let first = cache.metadata(CacheIdentity::for_client(ClientId::Amp), &paths[0])
         .unwrap().unwrap();
     changed.register_cache(&paths[0], &first, "amp", 0, 0, false, false).unwrap();
@@ -324,7 +324,7 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
             SelectionMode::LocalClients,
         )
         .unwrap();
-    partial.seed_cache_descriptors().unwrap();
+    partial.seed_scope_sources().unwrap();
     let transaction = rusqlite::Transaction::new_unchecked(
         &partial.db, rusqlite::TransactionBehavior::Immediate,
     ).unwrap();
@@ -384,12 +384,12 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
     let stale = query(root.path());
     let mut stale_snapshot = stale.begin_scope(root.path(), &context, &["amp".into()], None,
         SelectionMode::LocalClients).unwrap();
-    stale.seed_cache_descriptors().unwrap();
+    stale.seed_scope_sources().unwrap();
     stale.register_cache(&paths[1], &metadata, "amp", 0, 0, false, false).unwrap();
     let replacement = query(root.path());
     let mut next = replacement.begin_scope(root.path(), &context, &["amp".into()], None,
         SelectionMode::LocalClients).unwrap();
-    replacement.seed_cache_descriptors().unwrap();
+    replacement.seed_scope_sources().unwrap();
     replacement.register_cache(&paths[0], &first, "amp", 0, 0, false, false).unwrap();
     replacement.publish(&mut next).unwrap();
     assert_eq!(replacement.db.query_row(
@@ -414,7 +414,7 @@ fn seeded_cache_descriptors_pin_reuse_prune_and_preserve_registration_semantics(
             SelectionMode::LocalClients,
         )
         .unwrap();
-    abandoned.seed_cache_descriptors().unwrap();
+    abandoned.seed_scope_sources().unwrap();
     drop(abandoned);
     assert_eq!(
         observer
@@ -1673,6 +1673,261 @@ fn consumer_providers(snapshot: &UsageSnapshot) -> Vec<String> {
 }
 
 #[test]
+fn publication_rejects_missing_retiring_header_before_removing_its_reference() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let context = ResolvedLocalSourceContext::capture(
+        Some(home), false, crate::scanner::ScannerSettings::default(),
+    ).unwrap();
+    let clients = vec!["amp".into()];
+    let original = publish_local(
+        &query(root.path()), root.path(), &context, &clients, Some((100, 7)), None,
+    );
+    let path = root.path().join(format!("amp-{}.jsonl", original.generation));
+    let identity = CacheIdentity::for_client(ClientId::Amp);
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    let old = cache.metadata(identity, &path).unwrap().unwrap();
+    std::fs::write(&path, b"corrected usage").unwrap();
+    let latest = cache.write_source(
+        identity, &path, SourceFingerprint::from_path_samples_only(&path).unwrap(),
+        None, None, None, &mut |_| {}, &mut |_, _| Ok(()),
+        |writer| writer.push(&message("amp", "session", 100, Some("amp"), 11), false, false),
+    ).unwrap();
+    let candidate = query(root.path());
+    let mut next = candidate.begin_scope(
+        root.path(), &context, &clients, None, SelectionMode::LocalClients,
+    ).unwrap();
+    candidate.register_cache(&path, &latest, "amp", 0, 0, false, false).unwrap();
+    candidate.db.execute(
+        "CREATE TEMP TABLE saved_header AS SELECT * FROM mc_versions
+         WHERE source_id=?1 AND generation=?2",
+        params![old.source_id, old.generation],
+    ).unwrap();
+    let corruptor = Connection::open(root.path().join("source-message-cache.sqlite3")).unwrap();
+    corruptor.pragma_update(None, "foreign_keys", false).unwrap();
+    corruptor.execute(
+        "DELETE FROM mc_versions WHERE source_id=?1 AND generation=?2",
+        params![old.source_id, old.generation],
+    ).unwrap();
+    // The current source header is healthy; only the soon-to-retire scope
+    // requires the missing older header. Checking after retirement is too late.
+    assert!(candidate.publish(&mut next).is_err());
+    assert_eq!(candidate.db.query_row(
+        "SELECT current_generation FROM sq_scopes WHERE scope_key=?1",
+        [&original.scope], |row| row.get::<_, i64>(0),
+    ).unwrap(), original.generation);
+    candidate.db.execute("INSERT INTO mc_versions SELECT * FROM saved_header", []).unwrap();
+    assert_eq!(consumer_inputs(&original), vec![7]);
+    candidate.publish(&mut next).unwrap();
+    assert_eq!(consumer_inputs(&next), vec![11]);
+}
+
+#[test]
+fn targeted_registration_replaces_inherited_observed_cohort() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let context = ResolvedLocalSourceContext::capture(
+        Some(home), false, crate::scanner::ScannerSettings::default(),
+    ).unwrap();
+    let clients = vec!["amp".into()];
+    let original = publish_local(&query(root.path()), root.path(), &context, &clients,
+        Some((100, 7)), None);
+    let path = root.path().join(format!("amp-{}.jsonl", original.generation));
+    let archive = root.path().join("archive.jsonl");
+    std::fs::write(&archive, b"archive").unwrap();
+    let identity = CacheIdentity::for_client(ClientId::Amp);
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    let archived = cache.write_source(
+        identity, &archive, SourceFingerprint::from_path_samples_only(&archive).unwrap(),
+        None, None, None, &mut |_| {}, &mut |_, _| Ok(()),
+        |writer| writer.push(&message("amp", "session", 100, Some("archive"), 13), false, false),
+    ).unwrap();
+    let publisher = query(root.path());
+    let mut observed = publisher.begin_scope(root.path(), &context, &clients, None,
+        SelectionMode::LocalClients).unwrap();
+    assert!(publisher.inherit_scope_sources(&original, &observed, &[]).unwrap());
+    publisher.observe_cache(&archive, &archived, "amp", 0, false).unwrap();
+    publisher.publish(&mut observed).unwrap();
+    assert_eq!(consumer_totals(&observed).0, 20);
+
+    let targeted = query(root.path());
+    let mut next = targeted.begin_scope(root.path(), &context, &clients, None,
+        SelectionMode::LocalClients).unwrap();
+    assert!(targeted.inherit_scope_sources(&observed, &next, &[]).unwrap());
+    let metadata = cache.metadata(identity, &path).unwrap().unwrap();
+    targeted.register_cache(&path, &metadata, "amp", 0, 0, false, false).unwrap();
+    targeted.publish(&mut next).unwrap();
+    assert_eq!(consumer_inputs(&next), vec![7]);
+}
+
+#[test]
+fn full_mixed_discovery_reuses_exact_sources_and_prunes_each_unvisited_kind() {
+    for mode in [SelectionMode::Report, SelectionMode::LocalClients] {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let context = ResolvedLocalSourceContext::capture(
+            Some(home.clone()), false, crate::scanner::ScannerSettings::default(),
+        ).unwrap();
+        let clients = vec!["amp".into(), "claude".into(), "opencode".into()];
+        let cache = SourceMessageCache::open_from_root(Some(root.path()));
+        let amp_path = home.join("amp.jsonl");
+        let archive = home.join("archive.jsonl");
+        let write = |identity, path: &std::path::Path, client, key, input| {
+            std::fs::write(path, b"fixture").unwrap();
+            cache.write_source(
+                identity, path, SourceFingerprint::from_path_samples_only(path).unwrap(),
+                None, None, None, &mut |_| {}, &mut |_, _| Ok(()),
+                |writer| writer.push(&message(client, "session", 100, Some(key), input), false, false),
+            ).unwrap()
+        };
+        let amp = write(CacheIdentity::for_client(ClientId::Amp), &amp_path, "amp", "amp", 7);
+        let claude = CacheIdentity::for_client(ClientId::Claude);
+        let current = write(claude.with_scope(&home), &archive, "claude", "current", 13);
+        let _legacy = write(claude, &archive, "claude", "legacy", 17);
+        let retained = cache.retention_metadata(claude.with_scope(&home), &archive)
+            .unwrap().unwrap();
+        let sqlite = home.join("opencode.db");
+        local_fixture(&sqlite, &[("sqlite", 11)]);
+        let json = home.join("opencode.json");
+        std::fs::write(&json, br#"{"id":"json","role":"assistant","sessionID":"json-session","modelID":"gpt-4o","providerID":"openai","time":{"created":200.0},"tokens":{"input":23,"output":2,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0}"#).unwrap();
+
+        let capture = |include: bool, legacy: bool, include_json: bool, reject_copy: bool| {
+            let publisher = query(root.path());
+            let mut snapshot = publisher.begin_scope(
+                root.path(), &context, &clients, None, mode,
+            ).unwrap();
+            if reject_copy {
+                changed_copy_guard(&publisher.db, snapshot.generation);
+            }
+            publisher.seed_scope_sources().unwrap();
+            if include {
+                publisher.register_cache(&amp_path, &amp, "amp", 0, 0, false, false).unwrap();
+                publisher.observe_cache(
+                    &archive, if legacy { &retained } else { &current }, "claude", 0, false,
+                ).unwrap();
+                crate::usage_store::synchronize_opencode_sources(
+                    std::slice::from_ref(&sqlite),
+                    if include_json { std::slice::from_ref(&json) } else { &[] },
+                    root.path(),
+                    &mut |db, path, sqlite, order, key| {
+                        publisher.register_opencode(db, path, sqlite, order, key)
+                    },
+                ).unwrap();
+            }
+            publisher.publish(&mut snapshot).unwrap();
+            if reject_copy {
+                publisher.db.execute_batch("DROP TRIGGER reject_retired_copy").unwrap();
+            }
+            snapshot
+        };
+        let values = |snapshot: &UsageSnapshot| {
+            let mut values = consumer_inputs(snapshot);
+            values.sort_unstable();
+            values
+        };
+        let first = capture(true, true, true, false);
+        assert_eq!(values(&first), vec![7, 11, 13, 17, 23]);
+        let unchanged = capture(true, true, true, true);
+        assert_eq!(unchanged.generation, first.generation);
+        assert_eq!(values(&unchanged), vec![7, 11, 13, 17, 23]);
+
+        // SQLite and JSON share a source order, as do observed and legacy
+        // history. Visiting one kind must not retain the other kind's rows.
+        let reduced = capture(true, false, false, false);
+        assert_eq!(values(&reduced), vec![7, 11, 13]);
+        let stable = capture(true, false, false, true);
+        assert_eq!(stable.generation, reduced.generation);
+        assert_eq!(values(&stable), vec![7, 11, 13]);
+        std::fs::remove_file(&sqlite).unwrap();
+        local_fixture(&sqlite, &[("sqlite", 19)]);
+        let replaced = capture(true, false, false, false);
+        assert_eq!(values(&replaced), vec![7, 13, 19]);
+
+        // Removing the last pins must not resurrect the inherited base.
+        let empty = capture(false, false, false, false);
+        assert_eq!(values(&empty), Vec::<i64>::new());
+        let still_empty = capture(false, false, false, true);
+        assert_eq!(still_empty.generation, empty.generation);
+        assert_eq!(values(&still_empty), Vec::<i64>::new());
+    }
+}
+
+#[test]
+fn targeted_inheritance_preserves_unvisited_opencode_and_rolls_back_promotion() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let context = ResolvedLocalSourceContext::capture(
+        Some(home.clone()), false, crate::scanner::ScannerSettings::default(),
+    ).unwrap();
+    let clients = vec!["amp".into(), "opencode".into()];
+    let source = home.join("opencode.db");
+    local_fixture(&source, &[("opencode", 11)]);
+    let original = publish_local(&query(root.path()), root.path(), &context, &clients,
+        Some((100, 7)), Some((&source, 0)));
+    std::fs::remove_file(source).unwrap();
+    let path = root.path().join(format!("amp-{}.jsonl", original.generation));
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    let identity = CacheIdentity::for_client(ClientId::Amp);
+    let metadata = cache.metadata(identity, &path).unwrap().unwrap();
+    let unchanged = query(root.path());
+    let mut same = unchanged.begin_scope(root.path(), &context, &clients, None,
+        SelectionMode::LocalClients).unwrap();
+    changed_copy_guard(&unchanged.db, same.generation);
+    assert!(unchanged.inherit_scope_sources(&original, &same, &[]).unwrap());
+    unchanged.register_cache(&path, &metadata, "amp", 0, 0, false, false).unwrap();
+    unchanged.publish(&mut same).unwrap();
+    assert_eq!(same.generation, original.generation);
+    assert_eq!(consumer_totals(&same).0, 18);
+    unchanged.db.execute_batch("DROP TRIGGER reject_retired_copy").unwrap();
+
+    let candidate = query(root.path());
+    let mut next = candidate.begin_scope(root.path(), &context, &clients, None,
+        SelectionMode::LocalClients).unwrap();
+    assert!(candidate.inherit_scope_sources(&same, &next, &[]).unwrap());
+    std::fs::write(&path, b"changed").unwrap();
+    for fail in [true, false] {
+        let result = cache.write_source(
+            identity, &path, SourceFingerprint::from_path_samples_only(&path).unwrap(),
+            None, None, None, &mut |_| {},
+            &mut |db, metadata| {
+                candidate.register_cache_on(db, &path, metadata, "amp", 0, 0, false, false)?;
+                if fail { Err("injected source failure".into()) } else { Ok(()) }
+            },
+            |writer| writer.push(&message("amp", "session", 100, Some("amp"), 9), false, false),
+        );
+        if fail {
+            assert!(result.unwrap_err().contains("injected source failure"));
+            assert_eq!(consumer_totals(&same).0, 18);
+            assert_eq!(cache.metadata(identity, &path).unwrap().unwrap().generation, metadata.generation);
+        } else {
+            result.unwrap();
+        }
+    }
+    candidate.publish(&mut next).unwrap();
+    assert_eq!(consumer_totals(&next).0, 20);
+    assert_eq!(consumer_totals(&next).2, 2);
+
+    let stale = query(root.path());
+    let mut abandoned = stale.begin_scope(root.path(), &context, &clients, None,
+        SelectionMode::LocalClients).unwrap();
+    assert!(stale.inherit_scope_sources(&next, &abandoned, &[]).unwrap());
+    let replacement = query(root.path());
+    let mut current = replacement.begin_scope(root.path(), &context, &clients, None,
+        SelectionMode::LocalClients).unwrap();
+    assert!(replacement.inherit_scope_sources(&next, &current, &[]).unwrap());
+    let latest = cache.metadata(identity, &path).unwrap().unwrap();
+    replacement.register_cache(&path, &latest, "amp", 0, 1, false, false).unwrap();
+    replacement.publish(&mut current).unwrap();
+    assert!(stale.register_cache(&path, &latest, "amp", 0, 0, false, false).is_err());
+    assert!(stale.publish(&mut abandoned).is_err());
+    assert_eq!(consumer_totals(&current).0, 20);
+}
+
+#[test]
 fn lazy_opencode_registration_rolls_back_promotion_before_retry() {
     let root = TempDir::new().unwrap();
     let home = root.path().join("home");
@@ -1691,7 +1946,7 @@ fn lazy_opencode_registration_rolls_back_promotion_before_retry() {
     let candidate = query(root.path());
     let mut next = candidate.begin_scope(root.path(), &context, &clients, None,
         SelectionMode::LocalClients).unwrap();
-    candidate.seed_cache_descriptors().unwrap();
+    candidate.seed_scope_sources().unwrap();
     let cache = SourceMessageCache::open_from_root(Some(root.path()));
     let amp_path = root.path().join(format!("amp-{}.jsonl", original.generation));
     let metadata = cache.metadata(CacheIdentity::for_client(ClientId::Amp), &amp_path)

@@ -105,16 +105,21 @@ fn report_fact_identity_checks_frozen_bounds_turns_fallback_and_corruption() {
             Ok(())
         }, |_| Ok(()),
     ).unwrap();
-    cache.write_source(
+    let turns = cache.write_source(
         identity, &path, SourceFingerprint::from_path(&path).unwrap(),
         None, Some(&next), None, &mut |_| {},
         &mut |db, changed| {
             assert!(!same_report_facts_on(db, next.source_id, next.generation, changed.generation)?);
             Ok(())
-        }, |writer| {
-            writer.insert_codex_turn_id("new-turn")?;
-            writer.push(&message("second", 20), false, false)
-        },
+        }, |writer| writer.insert_codex_turn_id("new-turn"),
+    ).unwrap();
+    cache.write_source(
+        identity, &path, SourceFingerprint::from_path(&path).unwrap(),
+        None, Some(&turns), None, &mut |_| {},
+        &mut |db, changed| {
+            assert!(!same_report_facts_on(db, turns.source_id, turns.generation, changed.generation)?);
+            Ok(())
+        }, |writer| writer.push(&message("second", 20), false, false),
     ).unwrap();
 }
 
@@ -822,6 +827,8 @@ fn referenced_versions_survive_atomic_scope_gc_then_expire_after_unpinning() {
     cache.ensure_open().unwrap();
     cache.with_database(None,|db| db.execute_batch(
         "CREATE TABLE sq_scope_sources(scope_generation INTEGER,cache_source_id INTEGER,cache_generation INTEGER);
+         CREATE TABLE sq_scope_generations(id INTEGER PRIMARY KEY,complete INTEGER);
+         INSERT INTO sq_scope_generations VALUES(1,1);
          CREATE INDEX sq_cache_version ON sq_scope_sources(cache_source_id,cache_generation);",
     ).map_err(sql_error)).unwrap();
     let identity = CacheIdentity::for_client(ClientId::Amp);
@@ -854,7 +861,7 @@ fn referenced_versions_survive_atomic_scope_gc_then_expire_after_unpinning() {
             transaction
                 .execute("DELETE FROM sq_scope_sources", [])
                 .map_err(sql_error)?;
-            collect_unreferenced_versions_on(&transaction)?;
+            collect_unreferenced_versions_on(validate_collection_on(&transaction)?)?;
             transaction.commit().map_err(sql_error)
         })
         .unwrap();
@@ -2725,7 +2732,7 @@ fn gc_seeks_shared_prefix_bounds_and_repairs_unregistered_streams_transactionall
         )
         .unwrap();
     let other = publish(&cache, identity, &other_path, &[message("unrelated", 33)]);
-    let initial_rows = encode_fact(&rows(&cache, &initial)).unwrap();
+    let appended_rows = encode_fact(&rows(&cache, &appended)).unwrap();
     let other_rows = encode_fact(&rows(&cache, &other)).unwrap();
     cache.with_database(None, |db| {
         let shared: i64 = db.query_row(
@@ -2733,10 +2740,18 @@ fn gc_seeks_shared_prefix_bounds_and_repairs_unregistered_streams_transactionall
             params![appended.source_id, appended.generation], |row| row.get(0),
         ).map_err(sql_error)?;
         assert_eq!(shared, initial.generation);
-        // A missing logical version leaves both a stale mapping and physical
-        // suffix. Also inject facts with no mapping at all, as old GC allowed.
-        db.execute("DELETE FROM mc_versions WHERE source_id=?1 AND generation=?2",
-            params![appended.source_id, appended.generation]).map_err(sql_error)?;
+        // Unpublished tails and unregistered streams are collectible; the
+        // latest published header and its complete facts remain authoritative.
+        db.execute(
+            "INSERT INTO mc_rows SELECT source_id,generation,ordinal+2,dedup_key,retained,fallback,timestamp,message,digest,
+             session_id,model_id,client,provider_id,workspace,workspace_label
+             FROM mc_rows WHERE source_id=?1 AND generation=?2 AND ordinal=0",
+            params![initial.source_id, initial.generation],
+        ).map_err(sql_error)?;
+        db.execute(
+            "INSERT INTO mc_codex_turn_ids VALUES(?1,?2,'unpublished-suffix',?3)",
+            params![initial.source_id, initial.generation, appended.generation + 1],
+        ).map_err(sql_error)?;
         db.execute(
             "INSERT INTO mc_rows SELECT source_id,?2,ordinal,dedup_key,retained,fallback,timestamp,message,digest,
              session_id,model_id,client,provider_id,workspace,workspace_label
@@ -2753,7 +2768,7 @@ fn gc_seeks_shared_prefix_bounds_and_repairs_unregistered_streams_transactionall
         ).map_err(sql_error)?;
         {
             let transaction = db.unchecked_transaction().map_err(sql_error)?;
-            collect_unreferenced_versions_on(&transaction)?;
+            collect_unreferenced_versions_on(validate_collection_on(&transaction)?)?;
             transaction.rollback().map_err(sql_error)?;
         }
         let after: (i64, i64) = db.query_row(
@@ -2764,22 +2779,22 @@ fn gc_seeks_shared_prefix_bounds_and_repairs_unregistered_streams_transactionall
         Ok(())
     }).unwrap();
     cache.collect_unreferenced_versions().unwrap();
-    assert_eq!(encode_fact(&rows(&cache, &initial)).unwrap(), initial_rows);
+    assert_eq!(encode_fact(&rows(&cache, &appended)).unwrap(), appended_rows);
     assert_eq!(encode_fact(&rows(&cache, &other)).unwrap(), other_rows);
     cache
         .with_database(None, |db| {
-            let stored = read_version(db, initial.source_id, initial.generation)?;
+            let stored = read_version(db, appended.source_id, appended.generation)?;
             let mut turns = Vec::new();
             visit_codex_ids(db, &stored, &mut |id| {
                 turns.push(id.to_owned());
                 Ok(())
             })?;
-            assert_eq!(turns, vec!["prefix-turn"]);
+            assert_eq!(turns, vec!["prefix-turn", "suffix-turn"]);
             let physical: (i64, i64) = db.query_row(
             "SELECT (SELECT count(*) FROM mc_rows),(SELECT count(*) FROM mc_codex_turn_ids)",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).map_err(sql_error)?;
-            assert_eq!(physical, (2, 1));
+            assert_eq!(physical, (3, 2));
             Ok(())
         })
         .unwrap();
@@ -2827,7 +2842,9 @@ fn codex_append_corrections_and_truncation_keep_inherited_keyless_multiplicity_a
     let keyless_fact = encode_fact(&keyless).unwrap();
     let initial = full_parse(&[codex_message("first", 1), keyless.clone(), keyless.clone()]);
     cache.with_database(None,|db| {
-        db.execute_batch("CREATE TABLE sq_scope_sources(scope_generation INTEGER,cache_source_id INTEGER,cache_generation INTEGER);").map_err(sql_error)?;
+        db.execute_batch("CREATE TABLE sq_scope_sources(scope_generation INTEGER,cache_source_id INTEGER,cache_generation INTEGER);
+            CREATE TABLE sq_scope_generations(id INTEGER PRIMARY KEY,complete INTEGER);
+            INSERT INTO sq_scope_generations VALUES(1,1);").map_err(sql_error)?;
         db.execute("INSERT INTO sq_scope_sources VALUES(1,?1,?2)",params![initial.source_id,initial.generation]).map_err(sql_error)?;
         Ok(())
     }).unwrap();
@@ -3943,4 +3960,194 @@ fn full_stream_prefix_match_includes_indexed_metadata_not_only_payload_digest() 
         assert_eq!(model,facts[1].model_id);
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn missing_required_headers_fail_before_carry_and_gc_and_repair_exactly() {
+    for source_free in [false, true] {
+        let root = TempDir::new().unwrap();
+        let path = source(root.path(), "required.jsonl");
+        let cache = SourceMessageCache::open_from_root(Some(root.path()));
+        let identity = CacheIdentity::for_client(ClientId::Claude);
+        let old = publish(&cache, identity, &path, &[message("old", 10)]);
+        let latest = publish(&cache, identity, &path, &[message("new", 20)]);
+        let expected = encode_fact(&rows(&cache, &latest)).unwrap();
+        if source_free { fs::remove_file(&path).unwrap(); }
+        cache.with_database(None, |db| {
+            db.execute_batch("CREATE TEMP TABLE saved_header AS SELECT * FROM mc_versions WHERE 0;
+                INSERT INTO mc_migrations VALUES(x'01',x'02',1);").map_err(sql_error)?;
+            db.execute("INSERT INTO mc_migration_versions VALUES(x'01',x'02',?1,?2)", params![old.source_id,old.generation]).map_err(sql_error)?;
+            Ok(())
+        }).unwrap();
+        for missing in [&latest, &old] {
+            cache.with_database(None, |db| {
+                db.execute("INSERT INTO saved_header SELECT * FROM mc_versions WHERE source_id=?1 AND generation=?2",
+                    params![missing.source_id,missing.generation]).map_err(sql_error)?;
+                Ok(())
+            }).unwrap();
+            let writer = Connection::open(root.path().join("source-message-cache.sqlite3")).unwrap();
+            writer.pragma_update(None, "foreign_keys", false).unwrap();
+            writer.execute("DELETE FROM mc_versions WHERE source_id=?1 AND generation=?2",
+                params![missing.source_id,missing.generation]).unwrap();
+            cache.with_database(None, |db| {
+                let before: (i64,i64,i64) = db.query_row(
+                    "SELECT (SELECT generation FROM mc_sources WHERE id=?1),
+                            (SELECT count(*) FROM mc_rows),(SELECT count(*) FROM mc_migration_versions)",
+                    [latest.source_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(sql_error)?;
+                assert!(validate_durable_store_on(db).is_err());
+                let tx = db.unchecked_transaction().map_err(sql_error)?;
+                assert!(validate_collection_on(&tx)
+                    .and_then(collect_unreferenced_versions_on)
+                    .is_err());
+                tx.rollback().map_err(sql_error)?;
+                let after: (i64,i64,i64) = db.query_row(
+                    "SELECT (SELECT generation FROM mc_sources WHERE id=?1),
+                            (SELECT count(*) FROM mc_rows),(SELECT count(*) FROM mc_migration_versions)",
+                    [latest.source_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(sql_error)?;
+                assert_eq!(before, after);
+                Ok(())
+            }).unwrap();
+            assert!(cache.stored_sources().is_err());
+            if missing.generation == latest.generation {
+                assert!(cache.retention_metadata(identity, &path).is_err());
+            }
+            let reopened = SourceMessageCache::open_from_root(Some(root.path()));
+            assert!(reopened.ensure_open().is_err());
+            cache.with_database(None, |db| {
+                db.execute_batch("INSERT INTO mc_versions SELECT * FROM saved_header; DELETE FROM saved_header;").map_err(sql_error)?;
+                Ok(())
+            }).unwrap();
+            assert_eq!(encode_fact(&rows(&cache, &latest)).unwrap(), expected);
+            assert!(SourceMessageCache::open_from_root(Some(root.path())).ensure_open().is_ok());
+        }
+    }
+}
+
+#[test]
+fn scoped_metadata_batch_validates_storage_and_optional_pi_after_schema_changes() {
+    let root = TempDir::new().unwrap();
+    let path = source(root.path(), "pi.jsonl");
+    let identity = CacheIdentity::for_client(ClientId::Omp);
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    let mut value = message("one", 12);
+    value.client = "omp".into();
+    let current = publish(&cache, identity, &path, &[value]);
+    let latest = publish(&cache, identity, &path, &[message("two", 22)]);
+    assert_ne!(current.generation, latest.generation);
+    cache.with_database(None, |db| {
+        db.execute_batch("CREATE TABLE sq_scope_sources(scope_generation INTEGER,kind TEXT,path BLOB,cache_source_id INTEGER,cache_generation INTEGER);
+            CREATE TABLE sq_scope_generations(id INTEGER PRIMARY KEY,complete INTEGER);
+            INSERT INTO sq_scope_generations VALUES(1,1);").map_err(sql_error)?;
+        db.execute("INSERT INTO sq_scope_sources VALUES(1,'cache',?1,?2,?3)",
+            params![encode_path(&path)?,current.source_id,current.generation]).map_err(sql_error)?;
+        validate_scope_metadata_on(db, 1)?;
+        db.pragma_update(None, "foreign_keys", false).map_err(sql_error)?;
+        let tx = db.unchecked_transaction().map_err(sql_error)?;
+        tx.execute("DELETE FROM mc_versions WHERE source_id=?1 AND generation=?2",
+            params![current.source_id,current.generation]).map_err(sql_error)?;
+        assert!(validate_scope_metadata_on(&tx, 1).is_err());
+        assert!(validate_collection_on(&tx)
+            .and_then(collect_unreferenced_versions_on)
+            .is_err());
+        tx.rollback().map_err(sql_error)?;
+        validate_scope_metadata_on(db, 1)?;
+        let digest: Vec<u8> = db.query_row("SELECT reference_digest FROM mc_generation_storage WHERE source_id=?1 AND generation=?2",
+            params![current.source_id,current.generation], |r| r.get(0)).map_err(sql_error)?;
+        db.execute("UPDATE mc_generation_storage SET reference_digest=x'00' WHERE source_id=?1 AND generation=?2",
+            params![current.source_id,current.generation]).map_err(sql_error)?;
+        assert!(validate_scope_metadata_on(db, 1).is_err());
+        db.execute("UPDATE mc_generation_storage SET reference_digest=?3 WHERE source_id=?1 AND generation=?2",
+            params![current.source_id,current.generation,digest]).map_err(sql_error)?;
+        let state = sessions::pi::PiIncrementalCache { session_id: Some("joined".into()), ..Default::default() };
+        let bytes = encode(&state)?;
+        let good = encode(&(bytes.clone(), Sha256::digest(&bytes).to_vec()))?;
+        db.execute("UPDATE mc_versions SET pi_resume=?3 WHERE source_id=?1 AND generation=?2",
+            params![current.source_id,current.generation,good]).map_err(sql_error)?;
+        validate_scope_metadata_on(db, 1)?;
+        db.execute("UPDATE mc_versions SET pi_resume=?3 WHERE source_id=?1 AND generation=?2",
+            params![current.source_id,current.generation,encode(&(bytes,vec![0u8;32]))?]).map_err(sql_error)?;
+        assert!(validate_scope_metadata_on(db, 1).is_err());
+        db.execute_batch("ALTER TABLE mc_versions DROP COLUMN pi_resume").map_err(sql_error)?;
+        validate_scope_metadata_on(db, 1)?;
+        db.execute("UPDATE mc_meta SET value=1 WHERE key='schema_version'", []).map_err(sql_error)?;
+        validate_scope_metadata_on(db, 1)?;
+        db.execute("UPDATE mc_meta SET value=2 WHERE key='schema_version'", []).map_err(sql_error)?;
+        db.execute_batch("ALTER TABLE mc_versions ADD COLUMN pi_resume BLOB").map_err(sql_error)?;
+        validate_scope_metadata_on(db, 1)?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn empty_store_and_unpublished_orphan_are_not_required_headers() {
+    let root = TempDir::new().unwrap();
+    let path = source(root.path(), "orphan.jsonl");
+    let identity = CacheIdentity::for_client(ClientId::Claude);
+    let cache = SourceMessageCache::open_from_root(Some(root.path()));
+    cache.with_database(None, |db| {
+        validate_durable_store_on(db)?;
+        db.execute("INSERT INTO mc_sources(namespace,scope,path,active,generation) VALUES(?1,?2,?3,0,0)",
+            params![identity.namespace,identity.scope.as_slice(),encode_path(&path)?]).map_err(sql_error)?;
+        validate_required_headers_on(db)?;
+        assert!(read_metadata(db, identity, &path)?.is_none());
+        let source_id = db.last_insert_rowid();
+        db.execute_batch(
+            "CREATE TABLE sq_scope_sources(scope_generation INTEGER,kind TEXT,path BLOB,cache_source_id INTEGER,cache_generation INTEGER);
+             CREATE TABLE sq_scope_generations(id INTEGER PRIMARY KEY,complete INTEGER);
+             INSERT INTO sq_scope_generations VALUES(1,0);",
+        ).map_err(sql_error)?;
+        db.execute("INSERT INTO sq_scope_sources VALUES(1,'cache',?1,?2,0)",
+            params![encode_path(&path)?,source_id]).map_err(sql_error)?;
+        validate_required_headers_on(db)?;
+        db.execute("UPDATE sq_scope_generations SET complete=1", []).map_err(sql_error)?;
+        for generation in [Some(0_i64), None] {
+            db.execute("UPDATE sq_scope_sources SET cache_generation=?1", [generation]).map_err(sql_error)?;
+            let tx = db.unchecked_transaction().map_err(sql_error)?;
+            assert!(validate_collection_on(&tx)
+                .and_then(collect_unreferenced_versions_on)
+                .is_err());
+            tx.rollback().map_err(sql_error)?;
+        }
+        db.execute("DELETE FROM sq_scope_sources", []).map_err(sql_error)?;
+        let tx = db.unchecked_transaction().map_err(sql_error)?;
+        collect_unreferenced_versions_on(validate_collection_on(&tx)?)?;
+        tx.commit().map_err(sql_error)?;
+        validate_durable_store_on(db)
+    }).unwrap();
+}
+
+#[test]
+fn malformed_source_identity_cannot_create_a_duplicate_during_reingestion() {
+    for assignment in ["path='invalid'", "scope=zeroblob(1)"] {
+        let root = TempDir::new().unwrap();
+        let path = source(root.path(), "identity.jsonl");
+        let identity = CacheIdentity::for_client(ClientId::Claude);
+        let cache = SourceMessageCache::open_from_root(Some(root.path()));
+        let mut event = message("original", 23);
+        event.provider_id = "anthropic".into();
+        let metadata = publish(&cache, identity, &path, std::slice::from_ref(&event));
+        let expected = encode_fact(&rows(&cache, &metadata)).unwrap();
+        cache.with_database(None, |db| {
+            db.execute(&format!("UPDATE mc_sources SET {assignment} WHERE id=?1"), [metadata.source_id])
+                .map_err(sql_error)?;
+            Ok(())
+        }).unwrap();
+        assert!(SourceMessageCache::open_from_root(Some(root.path())).ensure_open().is_err());
+        assert!(cache.stored_sources().is_err());
+        cache.with_database(None, |db| {
+            let counts: (i64, i64) = db.query_row(
+                "SELECT (SELECT count(*) FROM mc_sources),(SELECT count(*) FROM mc_rows)",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(sql_error)?;
+            assert_eq!(counts, (1, 1));
+            db.execute("UPDATE mc_sources SET path=?2,scope=?3 WHERE id=?1",
+                params![metadata.source_id,encode_path(&path)?,identity.scope.as_slice()])
+                .map_err(sql_error)?;
+            Ok(())
+        }).unwrap();
+        let reopened = SourceMessageCache::open_from_root(Some(root.path()));
+        let refreshed = publish(&reopened, identity, &path, &[event]);
+        assert_eq!(refreshed.source_id, metadata.source_id);
+        assert_eq!(encode_fact(&rows(&reopened, &refreshed)).unwrap(), expected);
+    }
 }

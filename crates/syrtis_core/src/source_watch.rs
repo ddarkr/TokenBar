@@ -7,7 +7,10 @@ use crate::{scanner, ClientId, LocalParseOptions, ResolvedLocalSourceContext};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -19,11 +22,19 @@ pub struct LocalSourceWatchRoot {
     pub is_directory: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LocalSourceWatchPolicy {
+    Unrestricted,
+    JsonlOnly,
+    SqliteInput,
+    SqliteSharedMemory,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct LocalSourceWatchPolicyScope {
     pub path: PathBuf,
     pub is_directory: bool,
-    pub jsonl_only: bool,
+    pub policy: LocalSourceWatchPolicy,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -74,6 +85,71 @@ impl LocalSourceWatchManifest {
         &self.ignored_rules
     }
 
+    /// Reuse only observations captured for the current full ingestion, never
+    /// a retained watch baseline. Late writes keep that baseline dirty.
+    pub(crate) fn captured_primary_matches(
+        &self,
+        path: &Path,
+        fingerprint: &SourceFingerprint,
+    ) -> Result<bool, String> {
+        if !fingerprint.related_files.is_empty() {
+            return Ok(false);
+        }
+        let store = self
+            .known
+            .lock()
+            .map_err(|_| "source manifest lock unavailable")?;
+        let key = bincode::serialize(&CachedPath::from_path(path))
+            .map_err(|_| "source manifest path encoding failed")?;
+        let row: Option<(i64, Vec<u8>)> = store
+            .db
+            .prepare_cached("SELECT kind,state FROM temp.watch_known WHERE path=?1")
+            .map_err(|_| "source manifest metadata unavailable")?
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(|_| "source manifest metadata read failed")?;
+        let Some((kind, state)) = row else {
+            return Ok(false);
+        };
+        if ProbeKind::from_tag(kind)? != ProbeKind::File {
+            return Ok(false);
+        }
+        let state: Option<ObservedFile> =
+            bincode::deserialize(&state).map_err(|_| "source manifest fingerprint invalid")?;
+        let Some(state) = state else {
+            return Ok(false);
+        };
+        let modified_ns = state.modified
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as u64);
+        let offsets = sample_offsets(state.size);
+        if state.size != fingerprint.size
+            || modified_ns != Some(fingerprint.modified_ns)
+            || fingerprint.sample_hashes.len() != offsets.len()
+            || state.samples.len() != offsets.len()
+            || !fingerprint.sample_hashes.iter().zip(offsets).zip(&state.samples)
+                .all(|((sample, (offset, len)), hash)| {
+                    sample.offset == offset && sample.len == len as u64 && sample.hash == *hash
+                })
+        {
+            return Ok(false);
+        }
+        let Some(current) = metadata(path)? else {
+            return Ok(false);
+        };
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (current.mode() & 0o444 != 0).then_some((current.dev(), current.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity: Option<(u64, u64)> = None;
+        Ok(current.is_file()
+            && current.len() == state.size
+            && current.modified().ok() == state.modified
+            && identity == Some(state.identity))
+    }
+
     /// True is dirty, false is verified unchanged; unreadability is an error,
     /// never absence. A dirty result does not mutate the immutable baseline.
     pub fn check_known_sources(&self) -> Result<bool, String> {
@@ -115,7 +191,8 @@ impl LocalSourceWatchManifest {
             )?;
             let state: Option<ObservedFile> =
                 bincode::deserialize(state).map_err(|_| "source manifest fingerprint invalid")?;
-            changed |= observe(&path, ProbeKind::from_tag(kind)?)? != state;
+            let kind = ProbeKind::from_tag(kind)?;
+            changed |= !same_observation(&observe(&path, kind)?, &state, kind);
         }
         drop(rows);
         drop(statement);
@@ -128,9 +205,9 @@ impl LocalSourceWatchManifest {
 
     /// Full authoritative metadata check with a targeted-change plan. Every
     /// known probe is observed, store admission is verified before and after,
-    /// and retained-history drift forces rediscovery. Only existing
-    /// same-identity regular-file changes are eligible; anything else dirty
-    /// (topology, absent/created/deleted/replaced, database/WAL) rediscovers.
+    /// and retained-history drift forces rediscovery. Existing same-identity
+    /// regular files and stable database/WAL pairs are eligible; topology and
+    /// identity changes force rediscovery.
     /// `Unchanged` creates no replacement store and reuses this baseline. `Changed`
     /// carries a replacement holding exactly these pre-ingestion observations,
     /// so late writes after this read still dirty the replacement.
@@ -142,12 +219,14 @@ impl LocalSourceWatchManifest {
         store.admit()?;
         let mut statement = store
             .db
-            .prepare("SELECT path,kind,state FROM temp.watch_known ORDER BY path")
+            .prepare("SELECT path,kind,state FROM temp.watch_known")
             .map_err(|_| "source manifest metadata unavailable")?;
         let mut rows = statement
             .query([])
             .map_err(|_| "source manifest metadata unavailable")?;
         let mut fresh: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+        let mut databases = BTreeSet::new();
+        let mut paths = BTreeSet::new();
         let mut rediscover = false;
         while let Some(row) = rows
             .next()
@@ -176,7 +255,19 @@ impl LocalSourceWatchManifest {
             let state: Option<ObservedFile> =
                 bincode::deserialize(state).map_err(|_| "source manifest fingerprint invalid")?;
             let current = observe(&path, kind)?;
-            if current == state {
+            if same_observation(&current, &state, kind) {
+                continue;
+            }
+            if matches!(kind, ProbeKind::Database | ProbeKind::Wal) {
+                if let Some(database) = sqlite_primary(&path, kind) {
+                    if databases.len() < MAX_CHANGED_PATHS / 2 {
+                        databases.insert(database);
+                    } else if !databases.contains(&database) {
+                        rediscover = true;
+                    }
+                } else {
+                    rediscover = true;
+                }
                 continue;
             }
             let eligible = kind == ProbeKind::File
@@ -187,6 +278,7 @@ impl LocalSourceWatchManifest {
             }
             // ponytail: cap resident changed paths at 256; overflow rediscovers.
             if fresh.len() < MAX_CHANGED_PATHS {
+                paths.insert(path.clone());
                 fresh.insert(
                     path,
                     bincode::serialize(&current)
@@ -198,6 +290,20 @@ impl LocalSourceWatchManifest {
         }
         drop(rows);
         drop(statement);
+        if !databases.is_empty() {
+            let mut statement = store
+                .db
+                .prepare("SELECT kind,state FROM temp.watch_known WHERE path=?1")
+                .map_err(|_| "source manifest metadata unavailable")?;
+            for database in databases {
+                rediscover |= !self.capture_changed_sqlite_pair(
+                    &mut statement,
+                    &database,
+                    &mut fresh,
+                )?;
+                paths.insert(database);
+            }
+        }
         store.admit()?;
         if let Some(revision) = store.retained_revision {
             rediscover |= KnownStore::retained_revision(&store.db)? != revision;
@@ -210,19 +316,20 @@ impl LocalSourceWatchManifest {
         }
         let manifest = self.fork_manifest(&store, &fresh)?;
         Ok(LocalSourceVerification::Changed {
-            paths: fresh.into_keys().collect(),
+            paths: paths.into_iter().collect(),
             manifest,
         })
     }
 
     /// Targeted hint verification. Rust parses every file URL, validates each
-    /// hint against this captured baseline, and observes only the named rows.
+    /// hint against this captured baseline, and observes the named rows and
+    /// both members of any named database/WAL pair.
     /// Hints are never trusted as changed evidence: every returned path is
     /// freshly observed with its parser dependency siblings (Claude
     /// `.meta.json`/mirror variants/parent sessions, Jcode journals, Roo
     /// histories, Droid/Kimi/Kiro/Grok siblings). Unknown, empty, over-cap,
     /// malformed, non-file, absent, created, deleted, replaced, directory,
-    /// database, WAL, dependency-drift, or retained-revision-drift input
+    /// dependency-drift, or retained-revision-drift input
     /// returns `Rediscover`, never a narrowed plan; empty input keeps the
     /// authoritative `verify_changes`. `Unchanged` is never returned: only a
     /// full scan may claim nothing changed. `Changed` carries a replacement
@@ -233,14 +340,19 @@ impl LocalSourceWatchManifest {
         home_dir: &Path,
         hints: &[String],
     ) -> Result<LocalSourceVerification, String> {
-        if hints.is_empty() || hints.len() > MAX_CHANGED_PATHS {
+        if hints.is_empty() {
             return self.verify_changes();
+        }
+        if hints.len() > MAX_CHANGED_PATHS {
+            return Ok(LocalSourceVerification::Rediscover);
         }
         // Decode with the same URL parser as the FFI file_url emitter, so a
         // hint that cannot round-trip an emitted watch URL falls back.
         let mut candidates = Vec::with_capacity(hints.len());
         for hint in hints {
-            let url = reqwest::Url::parse(hint).map_err(|_| "hint unavailable")?;
+            let Ok(url) = reqwest::Url::parse(hint) else {
+                return Ok(LocalSourceVerification::Rediscover);
+            };
             if url.scheme() != "file"
                 || url.host_str().is_some_and(|host| !host.is_empty())
                 || url.query().is_some()
@@ -248,7 +360,10 @@ impl LocalSourceWatchManifest {
             {
                 return Ok(LocalSourceVerification::Rediscover);
             }
-            candidates.push(url.to_file_path().map_err(|_| "hint unavailable")?);
+            let Ok(path) = url.to_file_path() else {
+                return Ok(LocalSourceVerification::Rediscover);
+            };
+            candidates.push(path);
         }
         let store = self
             .known
@@ -260,36 +375,31 @@ impl LocalSourceWatchManifest {
             .db
             .prepare("SELECT kind,state FROM temp.watch_known WHERE path=?1")
             .map_err(|_| "source manifest metadata unavailable")?;
-        let mut baseline =
-            |path: &Path| -> Result<Option<(ProbeKind, Option<ObservedFile>)>, String> {
-                let key = bincode::serialize(&CachedPath::from_path(path))
-                    .map_err(|_| "source manifest path encoding failed")?;
-                let row: Option<(i64, Vec<u8>)> = statement
-                    .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .optional()
-                    .map_err(|_| "source manifest metadata read failed")?;
-                let row = row
-                    .map(|(kind, state)| (kind, self.overlay.get(path).cloned().unwrap_or(state)));
-                row.map(|(kind, state)| {
-                    Ok((
-                        ProbeKind::from_tag(kind)?,
-                        bincode::deserialize(&state)
-                            .map_err(|_| "source manifest fingerprint invalid")?,
-                    ))
-                })
-                .transpose()
-            };
         if let Some(revision) = store.retained_revision {
             if KnownStore::retained_revision(&store.db)? != revision {
                 return Ok(LocalSourceVerification::Rediscover);
             }
         }
         let mut fresh: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+        let mut paths = BTreeSet::new();
         // ponytail: byte-exact known-row match; alias spellings rediscover.
         for candidate in &candidates {
-            let Some((kind, state)) = baseline(candidate)? else {
+            let Some((kind, state)) = self.known_observation(&mut statement, candidate)? else {
                 return Ok(LocalSourceVerification::Rediscover);
             };
+            if matches!(kind, ProbeKind::Database | ProbeKind::Wal) {
+                let Some(database) = sqlite_primary(candidate, kind) else {
+                    return Ok(LocalSourceVerification::Rediscover);
+                };
+                if paths.contains(&database) {
+                    continue;
+                }
+                if !self.capture_changed_sqlite_pair(&mut statement, &database, &mut fresh)? {
+                    return Ok(LocalSourceVerification::Rediscover);
+                }
+                paths.insert(database);
+                continue;
+            }
             if kind != ProbeKind::File {
                 return Ok(LocalSourceVerification::Rediscover);
             }
@@ -303,7 +413,9 @@ impl LocalSourceWatchManifest {
                 if sibling == *candidate {
                     continue;
                 }
-                let Some((sibling_kind, sibling_state)) = baseline(&sibling)? else {
+                let Some((sibling_kind, sibling_state)) =
+                    self.known_observation(&mut statement, &sibling)?
+                else {
                     continue;
                 };
                 if observe(&sibling, sibling_kind)? != sibling_state {
@@ -318,12 +430,15 @@ impl LocalSourceWatchManifest {
                 // authoritative scan, which still discovers unhinted changes.
                 return Ok(LocalSourceVerification::Rediscover);
             }
-            // ponytail: hints are pre-capped at 256, so this map cannot overflow.
+            paths.insert(candidate.clone());
             fresh.insert(
                 candidate.clone(),
                 bincode::serialize(&current)
                     .map_err(|_| "source manifest fingerprint encoding failed")?,
             );
+            if fresh.len() > MAX_CHANGED_PATHS {
+                return Ok(LocalSourceVerification::Rediscover);
+            }
         }
         drop(statement);
         store.admit()?;
@@ -334,9 +449,62 @@ impl LocalSourceWatchManifest {
         }
         let manifest = self.fork_manifest(&store, &fresh)?;
         Ok(LocalSourceVerification::Changed {
-            paths: fresh.into_keys().collect(),
+            paths: paths.into_iter().collect(),
             manifest,
         })
+    }
+
+    fn known_observation(
+        &self,
+        statement: &mut rusqlite::Statement<'_>,
+        path: &Path,
+    ) -> Result<Option<(ProbeKind, Option<ObservedFile>)>, String> {
+        let key = bincode::serialize(&CachedPath::from_path(path))
+            .map_err(|_| "source manifest path encoding failed")?;
+        let row: Option<(i64, Vec<u8>)> = statement
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(|_| "source manifest metadata read failed")?;
+        row.map(|(kind, state)| {
+            let state = self.overlay.get(path).map_or(state.as_slice(), Vec::as_slice);
+            Ok((
+                ProbeKind::from_tag(kind)?,
+                bincode::deserialize(state)
+                    .map_err(|_| "source manifest fingerprint invalid")?,
+            ))
+        })
+        .transpose()
+    }
+
+    fn capture_changed_sqlite_pair(
+        &self,
+        statement: &mut rusqlite::Statement<'_>,
+        database: &Path,
+        fresh: &mut BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<bool, String> {
+        let wal = suffix(database, "-wal");
+        let mut changed = false;
+        for (path, expected) in [(database, ProbeKind::Database), (wal.as_path(), ProbeKind::Wal)] {
+            let Some((actual, previous)) = self.known_observation(statement, path)? else {
+                return Ok(false);
+            };
+            if actual != expected {
+                return Ok(false);
+            }
+            let current = observe(path, actual)?;
+            if !stable_sqlite_member(&previous, &current, actual)
+                || fresh.len() == MAX_CHANGED_PATHS
+            {
+                return Ok(false);
+            }
+            changed |= current != previous;
+            fresh.insert(
+                path.to_path_buf(),
+                bincode::serialize(&current)
+                    .map_err(|_| "source manifest fingerprint encoding failed")?,
+            );
+        }
+        Ok(changed)
     }
 
     fn fork_manifest(
@@ -496,7 +664,9 @@ impl KnownStore {
             drop(crate::store_query::QueryState::open(root)?);
             db = crate::usage_store::open_database(root)?;
         }
-        db.execute_batch("PRAGMA main.cache_size=-64; PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-64;
+        // Keep the disk-backed manifest bounded while avoiding tiny-cache churn
+        // when interleaved path lengths touch several B-tree leaves.
+        db.execute_batch("PRAGMA main.cache_size=-64; PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-256;
             CREATE TEMP TABLE watch_known(path BLOB PRIMARY KEY,kind INTEGER NOT NULL,state BLOB NOT NULL) WITHOUT ROWID;")
             .map_err(|_| "source manifest metadata initialization failed")?;
         let epoch = Self::epoch(&db)?.ok_or("source manifest store epoch absent")?;
@@ -617,10 +787,9 @@ impl KnownStore {
         let state = bincode::serialize(&state)
             .map_err(|_| "source manifest fingerprint encoding failed")?;
         self.db
-            .execute(
-                "INSERT OR REPLACE INTO temp.watch_known VALUES(?1,?2,?3)",
-                rusqlite::params![path, kind as i64, state],
-            )
+            .prepare_cached("INSERT OR REPLACE INTO temp.watch_known VALUES(?1,?2,?3)")
+            .map_err(|_| "source manifest fingerprint staging failed")?
+            .execute(rusqlite::params![path, kind as i64, state])
             .map_err(|_| "source manifest fingerprint staging failed")?;
         Ok(())
     }
@@ -629,7 +798,7 @@ impl KnownStore {
     /// epoch as `source`. Reuses the small page cache; no rescanner runs here.
     fn open_raw(root: &Path, source: &KnownStore) -> Result<Self, String> {
         let db = crate::usage_store::open_database(root)?;
-        db.execute_batch("PRAGMA main.cache_size=-64; PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-64;
+        db.execute_batch("PRAGMA main.cache_size=-64; PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-256;
             CREATE TEMP TABLE watch_known(path BLOB PRIMARY KEY,kind INTEGER NOT NULL,state BLOB NOT NULL) WITHOUT ROWID;")
             .map_err(|_| "source manifest metadata initialization failed")?;
         let epoch = Self::epoch(&db)?.ok_or("source manifest store epoch absent")?;
@@ -761,7 +930,11 @@ pub(crate) fn prepare_local_source_watch_manifest(
         .map(|(path, directory)| LocalSourceWatchPolicyScope {
             path: path.clone(),
             is_directory: *directory,
-            jsonl_only: *directory && discovery.task_policies.get(path) == Some(&true),
+            policy: if *directory && discovery.task_policies.get(path) == Some(&true) {
+                LocalSourceWatchPolicy::JsonlOnly
+            } else {
+                LocalSourceWatchPolicy::Unrestricted
+            },
         })
         .collect();
     let include_retained = clients.is_empty()
@@ -775,6 +948,10 @@ pub(crate) fn prepare_local_source_watch_manifest(
         .map_err(|_| "source manifest staging failed")?;
     let mut roots = BTreeMap::new();
     let mut policy_aliases = Vec::new();
+    let mut databases = Vec::new();
+    let mut shm_paths = BTreeSet::new();
+    let mut sqlite_inputs = BTreeSet::new();
+    let mut shm_inputs = Vec::new();
     for (path, directory) in paths {
         if ignored.contains(&path) || !context.admits_scan_root(&path) {
             continue;
@@ -796,23 +973,46 @@ pub(crate) fn prepare_local_source_watch_manifest(
                 policy_scopes.push(LocalSourceWatchPolicyScope {
                     path,
                     is_directory: false,
-                    jsonl_only: false,
+                    policy: LocalSourceWatchPolicy::Unrestricted,
                 });
             }
         }
-        if let Some(alias) =
-            add_watch_target(context, &ignored, &mut roots, &path, directory)?
-        {
+        let alias = add_watch_target(context, &ignored, &mut roots, &path, directory)?;
+        if kind == ProbeKind::Database {
+            databases.push((path.clone(), alias.clone()));
+        }
+        if !directory {
+            for target in std::iter::once(&path).chain(alias.as_ref()) {
+                if target.as_os_str().as_encoded_bytes().ends_with(b"-shm") {
+                    shm_inputs.push(target.clone());
+                }
+            }
+        }
+        if let Some(alias) = alias {
             let jsonl_only = directory && discovery.task_policies.get(&path) == Some(&true);
-            if jsonl_only {
+            if directory {
                 policy_aliases.push((path.clone(), alias.clone()));
             }
             policy_scopes.push(LocalSourceWatchPolicyScope {
                 path: alias,
                 is_directory: directory,
-                jsonl_only,
+                policy: if jsonl_only {
+                    LocalSourceWatchPolicy::JsonlOnly
+                } else {
+                    LocalSourceWatchPolicy::Unrestricted
+                },
             });
         }
+    }
+    for (database, alias) in databases {
+        add_sqlite_watch_policies(
+            &mut policy_scopes,
+            &mut shm_paths,
+            &mut sqlite_inputs,
+            &policy_aliases,
+            &database,
+            alias.as_deref(),
+        );
     }
     // A directory task already owns every descendant file and WAL. Retaining
     // one watch root per historical transcript would defeat the bounded lease.
@@ -827,22 +1027,33 @@ pub(crate) fn prepare_local_source_watch_manifest(
             .any(|root| path != root && path.starts_with(root))
     });
     let add_dependency_policy = |scopes: &mut Vec<LocalSourceWatchPolicyScope>, path: &Path| {
-        // Exceptions only matter inside a restricted producer root. Do not
-        // retain a second path list for every unrestricted historical source.
-        if !scopes.iter().any(|scope| {
-            !scope.jsonl_only
-                && (scope.path == path || (scope.is_directory && path.starts_with(&scope.path)))
-        }) && scopes
-            .iter()
-            .any(|scope| scope.jsonl_only && scope.is_directory && path.starts_with(&scope.path))
-        {
+        // SHM-named inputs need exact exceptions even under permissive roots.
+        // Other paths only need exceptions inside restricted producer roots.
+        let shm = path.as_os_str().as_encoded_bytes().ends_with(b"-shm");
+        let covered = scopes.iter().any(|scope| {
+            scope.policy == LocalSourceWatchPolicy::Unrestricted
+                && (scope.path == path || (!shm && scope.is_directory && path.starts_with(&scope.path)))
+                && (!shm || !scope.is_directory)
+        });
+        if !covered && (shm || scopes.iter().any(|scope| {
+            scope.policy == LocalSourceWatchPolicy::JsonlOnly
+                && scope.is_directory && path.starts_with(&scope.path)
+        })) {
             scopes.push(LocalSourceWatchPolicyScope {
                 path: path.to_path_buf(),
                 is_directory: false,
-                jsonl_only: false,
+                policy: LocalSourceWatchPolicy::Unrestricted,
             });
         }
     };
+    for path in &shm_inputs {
+        add_dependency_policy(&mut policy_scopes, path);
+        for (declared, physical) in &policy_aliases {
+            if let Ok(relative) = path.strip_prefix(physical) {
+                add_dependency_policy(&mut policy_scopes, &declared.join(relative));
+            }
+        }
+    }
     let mut add = |path: &Path,
                    kind: ProbeKind,
                    required: bool,
@@ -854,6 +1065,11 @@ pub(crate) fn prepare_local_source_watch_manifest(
         store.insert(path, kind, required)?;
         let alias =
             add_watch_target(context, &ignored, roots, path, kind == ProbeKind::Directory)?;
+        if kind == ProbeKind::Database {
+            add_sqlite_watch_policies(
+                &mut policy_scopes, &mut shm_paths, &mut sqlite_inputs, &policy_aliases, path, alias.as_deref(),
+            );
+        }
         // Reuse watch registration's resolution for every admitted producer
         // and dependency, including physical targets under another root.
         for target in std::iter::once(path).chain(alias.as_deref()) {
@@ -1020,6 +1236,72 @@ fn suffix(path: &Path, value: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn sqlite_primary(path: &Path, kind: ProbeKind) -> Option<PathBuf> {
+    if kind == ProbeKind::Database {
+        return Some(path.to_path_buf());
+    }
+    let bytes = path.as_os_str().as_encoded_bytes().strip_suffix(b"-wal")?;
+    // SAFETY: removing an ASCII suffix preserves the encoded OsStr boundary.
+    Some(PathBuf::from(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(bytes) }))
+}
+
+fn stable_sqlite_member(old: &Option<ObservedFile>, now: &Option<ObservedFile>, kind: ProbeKind) -> bool {
+    match (old, now) {
+        (Some(old), Some(now)) => old.identity == now.identity,
+        (None, None) => kind == ProbeKind::Wal,
+        _ => false,
+    }
+}
+
+fn add_sqlite_watch_policies(
+    scopes: &mut Vec<LocalSourceWatchPolicyScope>,
+    seen: &mut BTreeSet<PathBuf>,
+    input_seen: &mut BTreeSet<PathBuf>,
+    aliases: &[(PathBuf, PathBuf)],
+    database: &Path,
+    physical_database: Option<&Path>,
+) {
+    for database in std::iter::once(database).chain(physical_database) {
+        for (extension, policy) in [
+            ("", LocalSourceWatchPolicy::SqliteInput),
+            ("-wal", LocalSourceWatchPolicy::SqliteInput),
+            ("-shm", LocalSourceWatchPolicy::SqliteSharedMemory),
+        ] {
+            let sidecar = suffix(database, extension);
+            let resolved = resolved_alias(&sidecar);
+            for target in std::iter::once(sidecar.as_path()).chain(resolved.as_deref()) {
+                // Only SHM suppression depends on the alias name. Input aliases
+                // still request verification, including WALs with other names.
+                if policy == LocalSourceWatchPolicy::SqliteSharedMemory
+                    && !target.as_os_str().as_encoded_bytes().ends_with(b"-shm")
+                {
+                    continue;
+                }
+                let mut insert = |path: PathBuf| {
+                    let unique = if policy == LocalSourceWatchPolicy::SqliteInput {
+                        input_seen.insert(path.clone())
+                    } else {
+                        seen.insert(path.clone())
+                    };
+                    if unique {
+                        scopes.push(LocalSourceWatchPolicyScope {
+                            path,
+                            is_directory: false,
+                            policy,
+                        });
+                    }
+                };
+                insert(target.to_path_buf());
+                for (declared, physical) in aliases {
+                    if let Ok(relative) = target.strip_prefix(physical) {
+                        insert(declared.join(relative));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn add_watch_target(
     context: &ResolvedLocalSourceContext,
     ignored: &[PathBuf],
@@ -1050,7 +1332,13 @@ fn resolved_alias(path: &Path) -> Option<PathBuf> {
     let mut ancestor = path;
     loop {
         if let Ok(target) = std::fs::canonicalize(ancestor) {
-            return Some(target.join(path.strip_prefix(ancestor).ok()?));
+            // Joining an empty suffix appends a slash, breaking sidecar names.
+            let relative = path.strip_prefix(ancestor).ok()?;
+            return Some(if relative.as_os_str().is_empty() {
+                target
+            } else {
+                target.join(relative)
+            });
         }
         ancestor = ancestor.parent()?;
     }
@@ -1198,8 +1486,15 @@ fn observe(path: &Path, kind: ProbeKind) -> Result<Option<ObservedFile>, String>
             samples.push(hash_bytes(&buffer[..len]));
         }
     } else {
+        #[cfg(unix)]
+        let file = std::fs::File::open(path).map_err(|_| "source dependency is unreadable")?;
+        #[cfg(not(unix))]
         let mut file = std::fs::File::open(path).map_err(|_| "source dependency is unreadable")?;
         for (offset, len) in offsets {
+            #[cfg(unix)]
+            file.read_exact_at(&mut buffer[..len], offset)
+                .map_err(|_| "source dependency sampling failed")?;
+            #[cfg(not(unix))]
             file.seek(SeekFrom::Start(offset))
                 .and_then(|_| file.read_exact(&mut buffer[..len]))
                 .map_err(|_| "source dependency sampling failed")?;
@@ -1217,11 +1512,8 @@ fn observe(path: &Path, kind: ProbeKind) -> Result<Option<ObservedFile>, String>
             return Err("source identity changed during verification".into());
         }
     }
-    // Same SQLite no-frame equivalence as the parser fingerprint. Readability
-    // was checked above, so an unreadable zero WAL is never normalized away.
-    if kind == ProbeKind::Wal && size == 0 {
-        return Ok(None);
-    }
+    // Keep empty WAL identity for targeted topology checks; ordinary
+    // verification still treats a readable empty WAL as equivalent to absent.
     Ok(Some(ObservedFile {
         size,
         modified: Some(
@@ -1232,6 +1524,16 @@ fn observe(path: &Path, kind: ProbeKind) -> Result<Option<ObservedFile>, String>
         identity,
         samples,
     }))
+}
+
+fn same_observation(a: &Option<ObservedFile>, b: &Option<ObservedFile>, kind: ProbeKind) -> bool {
+    if kind == ProbeKind::Wal
+        && a.as_ref().is_none_or(|file| file.size == 0)
+        && b.as_ref().is_none_or(|file| file.size == 0)
+    {
+        return true;
+    }
+    a == b
 }
 
 /// SQLite VFS owns every descriptor for lock-bearing inodes. An ordinary
