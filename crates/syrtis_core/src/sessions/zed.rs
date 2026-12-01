@@ -14,6 +14,7 @@ use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::TokenBreakdown;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
@@ -215,7 +216,7 @@ fn parse_thread_row(db_path: &Path, row: ZedThreadRow) -> Option<UnifiedMessage>
     Some(message)
 }
 
-fn decode_thread_json(data_type: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_thread_json<'a>(data_type: &str, data: &'a [u8]) -> Result<Cow<'a, [u8]>, String> {
     match data_type.trim().to_ascii_lowercase().as_str() {
         "json" => {
             if data.len() as u64 > MAX_ZED_THREAD_JSON_BYTES {
@@ -224,7 +225,7 @@ fn decode_thread_json(data_type: &str, data: &[u8]) -> Result<Vec<u8>, String> {
                     MAX_ZED_THREAD_JSON_BYTES
                 ));
             }
-            Ok(data.to_vec())
+            Ok(Cow::Borrowed(data))
         }
         "zstd" => {
             let decoder = zstd::Decoder::new(data).map_err(|err| err.to_string())?;
@@ -239,7 +240,7 @@ fn decode_thread_json(data_type: &str, data: &[u8]) -> Result<Vec<u8>, String> {
                     MAX_ZED_THREAD_JSON_BYTES
                 ));
             }
-            Ok(decoded)
+            Ok(Cow::Owned(decoded))
         }
         other => Err(format!("unsupported data_type {other:?}")),
     }

@@ -1,3 +1,71 @@
+#[test]
+fn incremental_paths_preserve_order_and_fallback_before_later_errors() {
+    let root = TempDir::new().unwrap();
+    let query = query(root.path());
+    let context = ResolvedLocalSourceContext::capture(
+        Some(root.path().to_path_buf()),
+        false,
+        Default::default(),
+    )
+    .unwrap();
+    let mut snapshot = query
+        .begin_scope(
+            root.path(),
+            &context,
+            &["codex".into()],
+            None,
+            SelectionMode::Report,
+        )
+        .unwrap();
+    query.publish(&mut snapshot).unwrap();
+
+    let paths: Vec<_> = (0..9)
+        .map(|index| PathBuf::from(format!("session-{index}")))
+        .collect();
+    let invalid = PathBuf::from("malformed");
+    let missing = PathBuf::from("missing");
+    let insert = |path: &Path, index: usize, phase: &str| {
+        let encoded = bincode::options()
+            .serialize(&crate::message_cache::CachedPath::from_path(path))
+            .unwrap();
+        query
+            .db
+            .execute(
+                "INSERT INTO sq_scope_source_current
+                (scope_id,kind,lane,source_order,path,tag,headless,phase)
+             SELECT id,'cache','codex',?2,?3,0,0,?4 FROM sq_scopes WHERE current_generation=?1",
+                params![snapshot.generation, index, encoded, phase],
+            )
+            .unwrap();
+    };
+    for (index, path) in paths.iter().enumerate() {
+        insert(path, index, "0");
+    }
+    insert(&invalid, 9, "malformed");
+    let resolve = |batch: &[PathBuf]| {
+        query.incremental_sources(&snapshot, batch).map(|result| {
+            result.map(|rows| rows.into_iter().map(|row| row.index).collect::<Vec<_>>())
+        })
+    };
+    let mut batch: Vec<_> = paths.iter().rev().cloned().collect();
+    let expected: Vec<_> = (0..9).rev().collect();
+    assert_eq!(resolve(&batch[..3]).unwrap(), Some(vec![8, 7, 6]));
+    assert_eq!(resolve(&batch).unwrap(), Some(expected.clone()));
+    batch.push(paths[8].clone());
+    let mut repeated = expected;
+    repeated.push(8);
+    assert_eq!(resolve(&batch).unwrap(), Some(repeated));
+    batch[0] = missing.clone();
+    batch[1] = invalid.clone();
+    assert_eq!(resolve(&batch).unwrap(), None);
+    batch.swap(0, 1);
+    assert!(resolve(&batch).is_err());
+    insert(&paths[8], 10, "0");
+    batch[0] = paths[8].clone();
+    batch[1] = invalid;
+    assert_eq!(resolve(&batch).unwrap(), None);
+}
+
 // A legacy fixture needs the old physical layout, not only its version marker.
 fn legacy_source_registry(db: &Connection) {
     db.execute_batch(
