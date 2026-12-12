@@ -473,6 +473,7 @@ pub(crate) struct QueryState {
     completeness_checks: std::cell::Cell<u64>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct IncrementalSource {
     pub(crate) client: ClientId,
     pub(crate) index: usize,
@@ -899,78 +900,149 @@ impl QueryState {
         if self.pin(snapshot).is_err() {
             return Ok(None);
         }
-        let result = (|| {
-            let mut statement = self
-                .db
+        let result = self.resolve_incremental_paths(snapshot, paths);
+        self.unpin()?;
+        result
+    }
+
+    fn resolve_incremental_paths(
+        &self,
+        snapshot: &UsageSnapshot,
+        paths: &[PathBuf],
+    ) -> Result<Option<Vec<IncrementalSource>>, String> {
+        use rusqlite::ToSql;
+        use std::collections::{hash_map::Entry, HashMap};
+
+        const COLUMNS: &str = "kind,lane,source_order,tag,headless,phase,workspace,workspace_label";
+        let encode = |path: &Path| {
+            bincode::options()
+                .serialize(&crate::message_cache::CachedPath::from_path(path))
+                .map_err(|error| error.to_string())
+        };
+        let prepare_single = || {
+            self.db
                 .prepare(
                     "SELECT kind,lane,source_order,tag,headless,phase,workspace,workspace_label
-                 FROM sq_scope_sources WHERE scope_generation=?1 AND path=?2",
+             FROM sq_scope_sources WHERE scope_generation=?1 AND path=?2",
                 )
+                .map_err(|error| error.to_string())
+        };
+        let single = |statement: &mut rusqlite::Statement<'_>,
+                      key: &[u8]|
+         -> Result<Option<IncrementalSource>, String> {
+            let mut rows = statement
+                .query(params![snapshot.generation, key])
                 .map_err(|error| error.to_string())?;
-            let mut sources = Vec::with_capacity(paths.len());
-            for path in paths {
-                let encoded = bincode::options()
-                    .serialize(&crate::message_cache::CachedPath::from_path(path))
-                    .map_err(|error| error.to_string())?;
-                let mut rows = statement
-                    .query(params![snapshot.generation, encoded])
-                    .map_err(|error| error.to_string())?;
-                let Some(row) = rows.next().map_err(|error| error.to_string())? else {
-                    return Ok(None);
-                };
-                let kind = row.get_ref(0).map_err(|error| error.to_string())?;
-                let kind = kind.as_str().map_err(|error| error.to_string())?;
-                let lane = row.get_ref(1).map_err(|error| error.to_string())?;
-                let lane = lane.as_str().map_err(|error| error.to_string())?;
-                let index: usize = row.get(2).map_err(|error| error.to_string())?;
-                let tag: bool = row.get(3).map_err(|error| error.to_string())?;
-                let headless: bool = row.get(4).map_err(|error| error.to_string())?;
-                let phase: i32 = row.get(5).map_err(|error| error.to_string())?;
-                if kind != "cache"
-                    || (tag && (lane == "claude" || lane == "codex"))
-                    || !(phase == 0
-                        || (phase == 1
-                            && snapshot.mode == SelectionMode::Report
-                            && matches!(lane, "pi" | "kimchi" | "senpi" | "omp" | "micode")))
-                    || !matches!(
-                        row.get_ref(6).map_err(|error| error.to_string())?,
-                        rusqlite::types::ValueRef::Null
-                    )
-                    || !matches!(
-                        row.get_ref(7).map_err(|error| error.to_string())?,
-                        rusqlite::types::ValueRef::Null
-                    )
-                {
-                    return Ok(None);
-                }
-                let client = match lane {
-                    "claude" if !headless => ClientId::Claude,
-                    "codex" => ClientId::Codex,
-                    "pi" => ClientId::Pi,
-                    "kimchi" => ClientId::Kimchi,
-                    "senpi" => ClientId::Senpi,
-                    "omp" => ClientId::Omp,
-                    "hermes" if !headless && !tag => ClientId::Hermes,
-                    "zed" if !headless && !tag => ClientId::Zed,
-                    "antigravity-cli" if !headless && !tag => ClientId::AntigravityCli,
-                    "micode" if !headless && tag => ClientId::MiMoCode,
-                    _ => return Ok(None),
-                };
-                if rows.next().map_err(|error| error.to_string())?.is_some() {
-                    return Ok(None);
-                }
-                sources.push(IncrementalSource {
-                    client,
-                    index,
-                    headless,
-                    tag,
-                });
+            let Some(row) = rows.next().map_err(|error| error.to_string())? else {
+                return Ok(None);
+            };
+            let source = Self::decode_incremental_source(row, snapshot.mode)?;
+            if source.is_some() && rows.next().map_err(|error| error.to_string())?.is_some() {
+                return Ok(None);
             }
-            Ok(Some(sources))
-        })();
-        let released = self.unpin();
-        released?;
-        result
+            Ok(source)
+        };
+        // A small hint list is cheaper to resolve with one prepared statement.
+        if paths.len() <= 8 {
+            let mut statement = prepare_single()?;
+            return paths
+                .iter()
+                .map(|path| single(&mut statement, &encode(path)?))
+                .collect();
+        }
+
+        // Look up the bounded hint set in one registry scan. Only matching paths
+        // enter the map. Resolve errors and ambiguity in the caller's input order.
+        enum Hit {
+            Unique(Result<Option<IncrementalSource>, String>),
+            Ambiguous,
+        }
+        let keys = paths
+            .iter()
+            .map(|path| encode(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let placeholders = vec!["?"; keys.len()].join(",");
+        let sql = format!(
+            "SELECT {COLUMNS},path FROM sq_scope_sources WHERE scope_generation=? AND path IN ({placeholders})"
+        );
+        let parameters = std::iter::once(&snapshot.generation as &dyn ToSql)
+            .chain(keys.iter().map(|key| key as &dyn ToSql));
+        let mut statement = self.db.prepare(&sql).map_err(|error| error.to_string())?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(parameters))
+            .map_err(|error| error.to_string())?;
+        let mut hits = HashMap::<Vec<u8>, Hit>::with_capacity(keys.len());
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            match hits.entry(row.get(8).map_err(|error| error.to_string())?) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Hit::Unique(Self::decode_incremental_source(
+                        row,
+                        snapshot.mode,
+                    )));
+                }
+                Entry::Occupied(mut entry) => {
+                    entry.insert(Hit::Ambiguous);
+                }
+            }
+        }
+        keys.iter()
+            .map(|key| match hits.get(key) {
+                None => Ok(None),
+                Some(Hit::Unique(result)) => result.clone(),
+                // The original lookup checks the first row before rejecting a second.
+                Some(Hit::Ambiguous) => single(&mut prepare_single()?, key),
+            })
+            .collect()
+    }
+
+    fn decode_incremental_source(
+        row: &rusqlite::Row<'_>,
+        mode: SelectionMode,
+    ) -> Result<Option<IncrementalSource>, String> {
+        let kind = row.get_ref(0).map_err(|error| error.to_string())?;
+        let kind = kind.as_str().map_err(|error| error.to_string())?;
+        let lane = row.get_ref(1).map_err(|error| error.to_string())?;
+        let lane = lane.as_str().map_err(|error| error.to_string())?;
+        let index: usize = row.get(2).map_err(|error| error.to_string())?;
+        let tag: bool = row.get(3).map_err(|error| error.to_string())?;
+        let headless: bool = row.get(4).map_err(|error| error.to_string())?;
+        let phase: i32 = row.get(5).map_err(|error| error.to_string())?;
+        if kind != "cache"
+            || (tag && (lane == "claude" || lane == "codex"))
+            || !(phase == 0
+                || (phase == 1
+                    && mode == SelectionMode::Report
+                    && matches!(lane, "pi" | "kimchi" | "senpi" | "omp" | "micode")))
+            || !matches!(
+                row.get_ref(6).map_err(|error| error.to_string())?,
+                rusqlite::types::ValueRef::Null
+            )
+            || !matches!(
+                row.get_ref(7).map_err(|error| error.to_string())?,
+                rusqlite::types::ValueRef::Null
+            )
+        {
+            return Ok(None);
+        }
+        let client = match lane {
+            "claude" if !headless => ClientId::Claude,
+            "codex" => ClientId::Codex,
+            "pi" => ClientId::Pi,
+            "kimchi" => ClientId::Kimchi,
+            "senpi" => ClientId::Senpi,
+            "omp" => ClientId::Omp,
+            "hermes" if !headless && !tag => ClientId::Hermes,
+            "zed" if !headless && !tag => ClientId::Zed,
+            "antigravity-cli" if !headless && !tag => ClientId::AntigravityCli,
+            "micode" if !headless && tag => ClientId::MiMoCode,
+            _ => return Ok(None),
+        };
+        Ok(Some(IncrementalSource {
+            client,
+            index,
+            headless,
+            tag,
+        }))
     }
 
     /// Inherit a targeted capture without pruning unvisited sources. Only an

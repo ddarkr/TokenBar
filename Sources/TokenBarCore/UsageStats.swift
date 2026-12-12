@@ -188,7 +188,7 @@ extension UsageStats {
 
 extension Streaks {
     /// Port of computeStreaks: walk every calendar day in the range; a day is
-    /// active when it has tokens or messages. Current counts back from the range end.
+    /// active when it has tokens or messages. The final run is the current streak.
     public static func compute(
         perDayMap: [String: PerDay], rangeStart: String, rangeEnd: String
     ) -> Streaks {
@@ -198,7 +198,6 @@ extension Streaks {
 
         var longest = 0
         var run = 0
-        var current = 0
         for n in start.number...end.number {
             let active = perDayMap[ISODay(number: n).iso]?.isActive ?? false
             if active {
@@ -208,9 +207,6 @@ extension Streaks {
                 run = 0
             }
         }
-        for n in stride(from: end.number, through: start.number, by: -1) {
-            if perDayMap[ISODay(number: n).iso]?.isActive == true { current += 1 } else { break }
-        }
-        return Streaks(longest: longest, current: current)
+        return Streaks(longest: longest, current: run)
     }
 }
