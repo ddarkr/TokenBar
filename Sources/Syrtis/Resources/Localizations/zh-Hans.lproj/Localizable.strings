@@ -709,3 +709,13 @@
 "Disk.Optimized" = "数据库优化完成。";
 "Disk.ResetDone" = "已重置收集的用量。";
 "Disk.Outcome" = "实测总用量：操作前 %@ → 操作后 %@。";
+
+/* Usage trend and dashboard navigation */
+"All clients" = "所有客户端";
+"More" = "更多";
+"Usage trend" = "用量趋势";
+"Other" = "其他";
+"All time" = "全部时间";
+"No token counts in this range." = "此期间没有记录到 Token 数量。";
+"No cost data in this range." = "此期间没有费用数据。";
+"%lld weeks" = "%lld 周";

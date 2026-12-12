@@ -241,8 +241,8 @@ final class GlassPanelPresenter {
 /// Visual parameters, each tuned by eye against the real screen. The round
 /// notes record why a value is what it is so a later pass edits one line.
 enum GlassPanelStyle {
-    /// Panel corner, eyeballed against the macOS 27 Wi-Fi dropdown.
-    static let cornerRadius: CGFloat = 16
+    /// Shared by the window clipping layer and the SwiftUI glass surface.
+    static let cornerRadius: CGFloat = 24
     /// Gap between the menu bar and the panel's top edge.
     static let menuBarGap: CGFloat = 6
     /// Keeps the panel off the screen edge when the item sits near a corner.

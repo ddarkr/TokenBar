@@ -5,11 +5,8 @@ import Foundation
 /// Declaration order is render order, exactly as `AppView`'s is tab order, so
 /// "what appears where" has one source rather than two that can disagree.
 public enum OverviewCard: String, CaseIterable, Sendable {
-    /// Order restored 2026-08-17 after being got wrong once: the usage chart
-    /// comes before the limits card, which is where it sat before this lens was
-    /// reorganised. The commit that "restored" it had them the other way round
-    /// and said so in its message; the pinned order below is what caught it.
-    case quotaSummary, chart, limits, trace, models, streaks
+    /// Keep the chart visible above subscription summaries and details.
+    case chart, quotaSummary, limits, trace, models, streaks
 
     /// Sentence-cased id as the translation key: `quotaSummary` is
     /// "Quota summary", the key the string catalogs carry. Title case

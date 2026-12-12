@@ -1,63 +1,77 @@
 import SwiftUI
 
-/// The eight-lens row under the header, port of ViewSwitch.tsx. WHAT axis,
-/// visually distinct from the client WHO row above it (glass selected pill
-/// on a quiet row): a single floating glass bar with a quiet sliding thumb.
-///
-/// All eight lenses stay reachable at 400pt via native horizontal overflow
-/// with the selection scrolled into view — no minimumScaleFactor cram.
-/// Order, raw values and bindings are untouched: the row renders `views`
-/// in the given order and writes the bound `AppView` directly.
+/// Primary lenses and their overflow share a single glass navigation surface.
 struct ViewSwitch: View {
     @Binding var active: AppView
     let views: [AppView]
 
     @Namespace private var thumb
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 2) {
-                    ForEach(views, id: \.self) { view in
-                        Button {
-                            active = view
-                        } label: {
-                            Text(view.label)
-                                .font(active == view ? NativeDesign.bodyFont.weight(.semibold) : NativeDesign.bodyFont)
-                                .foregroundStyle(active == view ? .primary : .secondary)
-                                .lineLimit(1)
-                                .fixedSize()
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .modifier(SelectionBackground(
-                                    isSelected: active == view,
-                                    shape: RoundedRectangle(cornerRadius: 6), namespace: thumb))
-                                .contentShape(RoundedRectangle(cornerRadius: 6))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(active == view ? .isSelected : [])
-                        .id(view)
-                    }
+        let primary = views.prefix(3)
+        let overflow = views.dropFirst(3)
+        HStack(spacing: 2) {
+            ForEach(primary, id: \.self) { view in
+                Button {
+                    active = view
+                } label: {
+                    Text(view.label)
+                        .font(active == view ? NativeDesign.bodyFont.weight(.semibold) : NativeDesign.bodyFont)
+                        .foregroundStyle(Color.primary.opacity(active == view ? 1 : 0.75))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .modifier(SelectionBackground(
+                            isSelected: active == view, shape: Capsule(), namespace: thumb))
+                        .contentShape(Capsule())
                 }
-                .padding(2)
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active == view ? .isSelected : [])
             }
-            .onAppear { proxy.scrollTo(active, anchor: nil) }
-            .onChange(of: active) { _, next in
-                if reduceMotion {
-                    proxy.scrollTo(next, anchor: nil)
-                } else {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(next, anchor: nil)
-                    }
-                }
+            if !overflow.isEmpty {
+                overflowMenu(overflow)
             }
         }
-        .padding(2)
-        // The bar itself is the floating navigation glass; the thumb keeps
-        // the shared quiet fill (glass nested in glass renders murky).
-        // navigationGlass owns the 26+/14/accessible fallbacks.
-        .navigationGlass(cornerRadius: 10)
+        .padding(3)
+        .navigationGlass(cornerRadius: 19)
         .panelSelectionSlide(active)
+    }
+
+    private func overflowMenu(_ overflow: ArraySlice<AppView>) -> some View {
+        let selected = overflow.contains(active)
+        return Menu {
+            ForEach(overflow, id: \.self) { view in
+                Button {
+                    active = view
+                } label: {
+                    if active == view {
+                        Label(view.label, systemImage: "checkmark")
+                    } else {
+                        Text(view.label)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if selected {
+                    Text(active.label)
+                        .font(NativeDesign.bodyFont.weight(.semibold))
+                        .lineLimit(1)
+                }
+                Image(systemName: "ellipsis")
+                    .font(NativeDesign.bodyFont.weight(.semibold))
+            }
+            .foregroundStyle(selected ? .primary : .secondary)
+            .padding(.horizontal, 8)
+            .frame(minWidth: 34, minHeight: 32)
+            .modifier(SelectionBackground(
+                isSelected: selected, shape: Capsule(), namespace: thumb))
+            .contentShape(Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("More")
+        .accessibilityValue(selected ? active.label : "")
+        .help("More")
     }
 }

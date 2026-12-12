@@ -8554,6 +8554,37 @@ enum SelfTest {
 
         let chartPayload = activityPayload(end: "2026-07-05", days: [
             activityDay("vis", "2026-07-03"), activityDay("hid", "2026-07-05")])
+        let trendPayload = activityPayload(end: "2026-07-07", days: [
+            activityDay("a", "2026-07-01", tokens: 40),
+            activityDay("b", "2026-07-02", tokens: 30),
+            activityDay("c", "2026-07-04", tokens: 15, cost: 2),
+            activityDay("d", "2026-07-06", tokens: 10, cost: 4),
+            activityDay("hidden", "2026-07-07", tokens: 1000, cost: 1000),
+        ])
+        let trendIDs = ["d", "c", "b", "a"]
+        let trendRange = UsageStats(payload: trendPayload, selectedClients: Set(trendIDs)).dateRange
+        let trend = UsageTrend(payload: trendPayload, clientIds: trendIDs, range: trendRange, metric: .tokens)
+        expect(trend.count == 6 && trend.series.map(\.client) == ["a", "b", nil]
+            && trend.series.last?.values.map(\.tokens) == [0, 0, 0, 15, 0, 10],
+            "Trend excludes hidden clients before ranking, keeps empty days and combines the tail")
+        let spend = UsageTrend(payload: trendPayload, clientIds: trendIDs, range: trendRange, metric: .cost)
+        expect(spend.series.map(\.client) == ["d", "c", nil]
+            && spend.series.last?.values.map(\.cost) == [1, 1, 0, 0, 0, 0],
+            "Price re-ranks trend lines by spend")
+        expect(UsageTrend(payload: trendPayload, clientIds: [], range: trendRange, metric: .tokens).series.isEmpty,
+               "An empty selection never falls back to all clients")
+        let longHistory = activityPayload(end: "2026-12-13", days: [
+            activityDay("vis", "2026-07-01", tokens: Int64.max),
+            activityDay("vis", "2026-07-03"),
+            activityDay("vis", "2026-12-13", tokens: 0, cost: 2),
+        ])
+        let grouped = UsageTrend(payload: longHistory, clientIds: ["vis"],
+                                 range: longHistory.meta.dateRange, metric: .tokens)
+        expect(grouped.interval == 7 && grouped.count == 24
+            && grouped.series.first?.values.first?.tokens == Int64.max
+            && grouped.series.first?.values.last?.cost == 2
+            && grouped.dates(23) == "2026-12-09 – 2026-12-13",
+            "Trend saturates token totals, keeps cost-only history and clips its final interval")
         let chartColors = ModelColorMap(report: nil)
         for stack in StackBy.allCases {
             for year in [nil, "2026"] as [String?] {
@@ -9369,15 +9400,13 @@ enum SelfTest {
                 == ringBaseWidth + HeatmapLayout.lastColumnLabelMargin
                 && ContributionHeatmap.contentWidth(visibleCols: 5, monthLabelCols: [(col: 2, label: "Jul")]) == ringBaseWidth,
             "a month label on the last renderable column adds the named trailing margin; any other column adds none")
-        // C6 — chart-view integration. Legacy persisted values still decode,
-        // and the cmd-G cycle closes: Bars -> Heatmap -> 3D -> Bars.
         expect(
-            ChartView(raw: "2d") == .bars && ChartView(raw: "3d") == .threeD && ChartView(raw: "heat") == .heatmap
-                && ChartView(raw: "garbage") == .bars
-                && ChartView.bars.next == .heatmap && ChartView.heatmap.next == .threeD
-                && ChartView.threeD.next == .bars && ChartView.bars.next.next.next == .bars,
-            "legacy '2d'/'3d' decode unchanged, 'heat' maps to Heatmap, an unknown value falls back to "
-                + "Bars, and cmd-G cycles Bars -> Heatmap -> 3D -> Bars, three presses returning to start")
+            ChartView.initial == .trend && ChartView(raw: "trend") == .trend
+                && ChartView(raw: "2d") == .bars && ChartView(raw: "3d") == .threeD
+                && ChartView(raw: "heat") == .heatmap && ChartView(raw: "garbage") == .bars
+                && ChartView.trend.next == .bars && ChartView.bars.next == .heatmap
+                && ChartView.heatmap.next == .threeD && ChartView.threeD.next == .trend,
+            "Trend opens by default, persisted chart modes still decode and ⌘G visits all four views")
         // MARK: - Tray frame aspect (append-only section)
 
         // `anim-parrot` art is 48x36. `loadFrames` used to assign 18x18
@@ -15990,8 +16019,8 @@ enum SelfTest {
         // because someone reorganised a lens, and the anchor must survive a
         // hand-edited preference for the same reason `AppView`'s does.
         expect(OverviewCard.allCases.map(\.rawValue)
-                == ["quotaSummary", "chart", "limits", "trace", "models", "streaks"],
-               "OC1 the usage chart precedes the limits card, as it did before the move")
+                == ["chart", "quotaSummary", "limits", "trace", "models", "streaks"],
+               "OC1 the usage chart opens Overview ahead of the quota summary")
         expect(OverviewCard.visible(hiddenRaw: "") == OverviewCard.allCases,
                "OC2 the default shows every card, so an upgrade changes nothing")
         expect(OverviewCard.visible(hiddenRaw: "limits,trace")

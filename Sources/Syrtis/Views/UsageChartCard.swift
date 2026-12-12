@@ -25,42 +25,35 @@ enum UsageChartGeometry {
     }
 }
 
-/// Pure resolution of the stored `chartViewRaw` string into a view case, kept
-/// outside the View body (and outside `@AppStorage`/MainActor state) so
-/// SelfTest can exercise the unknown-value fallback directly
-/// (FLAT-HEATMAP invariant 7: any value besides "heat"/"3d" — including the
-/// legacy "2d" and anything unrecognized — falls back to Bars, no migration).
-enum ChartView: String {
+/// Picker order is also the ⌘G cycle. Keep the old raw values and fallback
+/// so a saved chart remains selected when upgrading.
+enum ChartView: String, CaseIterable {
+    case trend
     case bars = "2d"
     case heatmap = "heat"
     case threeD = "3d"
+
+    static let initial = ChartView.trend
 
     init(raw: String) {
         self = ChartView(rawValue: raw) ?? .bars
     }
 
-    /// ⌘G's cycle order — matches the header picker's left-to-right order
-    /// (bars → heatmap → 3D → bars). Round 6, FIX 1: `PopoverView`'s ⌘G
-    /// handler used to hardcode a binary `"2d" <-> "3d"` toggle; once
-    /// Heatmap became a third state, pressing ⌘G while on Heatmap jumped to
-    /// Bars and then cycled Bars↔3D forever — a keyboard user could never
-    /// get back to Heatmap. `ChartView` is the only place that knows the
-    /// full state set and its order now, so a future fourth view only needs
-    /// one edit here, not a second copy of the cycle logic in the key
-    /// handler.
-    var next: ChartView {
+    var label: String {
         switch self {
-        case .bars: return .heatmap
-        case .heatmap: return .threeD
-        case .threeD: return .bars
+        case .trend: "Usage trend"
+        case .bars: "Bars"
+        case .heatmap: "Heatmap"
+        case .threeD: "3D"
         }
+    }
+
+    var next: ChartView {
+        let index = Self.allCases.firstIndex(of: self)!
+        return Self.allCases[(index + 1) % Self.allCases.count]
     }
 }
 
-/// The "Token Usage" card, port of UsageBarGraph2D.tsx: trailing-30-day
-/// stacked bars (Model/Agent stacking, Tokens/Price metric, wrapping legend,
-/// rich hover tooltip) toggling with the full-year 3D contribution grid or
-/// the flat year heatmap — the latter two share one `buildGrid` call.
 struct UsageChartCard: View {
     let payload: UsagePayload
     /// Clients included in the stack (the active tab's slice).
@@ -73,11 +66,8 @@ struct UsageChartCard: View {
 
     @AppStorage("tokenbar.chart.stackBy") private var stackByRaw = StackBy.model.rawValue
     @AppStorage("tokenbar.chart.metric") private var metricRaw = ChartMetric.tokens.rawValue
-    /// Round 6 audit 2: matches the sibling `stackByRaw`/`metricRaw` defaults
-    /// right above — `ChartView.bars.rawValue`, not the bare "2d" literal
-    /// this used to duplicate (the exact kind of hardcoded state-name string
-    /// this round's audit went looking for).
-    @AppStorage("tokenbar.chart.view") private var chartViewRaw = ChartView.bars.rawValue
+    @AppStorage("tokenbar.chart.view") private var chartViewRaw = ChartView.initial.rawValue
+    @State private var showsTotals = false
 
     private static let legendMax = 12
 
@@ -100,61 +90,131 @@ struct UsageChartCard: View {
     private var gridYear: String { year ?? String(Format.todayKey().prefix(4)) }
 
     var body: some View {
+        if chartView == .trend {
+            trend
+        } else {
+            historicalChart
+        }
+    }
+
+    private var trend: some View {
+        let data = UsageTrend(payload: payload, clientIds: clientIds, range: stats.dateRange, metric: metric)
+        let amount = UsageTrend.Amount(tokens: stats.totalTokens, cost: stats.totalCost)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(year ?? "All time".localized)
+                    .font(NativeDesign.sectionFont)
+                Spacer()
+                metricPicker
+                chartMenu
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Button {
+                    showsTotals.toggle()
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(amount.display(metric))
+                            .font(.system(size: 34, weight: .semibold).monospacedDigit())
+                        if metric == .tokens {
+                            Text("Tokens")
+                                .font(NativeDesign.sectionFont)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Total")
+                .popover(isPresented: $showsTotals) {
+                    TokenUsageRow(stats: stats).frame(width: 340).padding()
+                }
+                .layoutPriority(1)
+                Spacer(minLength: 0)
+                Text("%lld active days".localized(stats.activeDays))
+                    .font(NativeDesign.detailFont)
+                    .foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            UsageTrendChart(trend: data)
+                .panelCrossfade(metricRaw)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+    }
+
+    private var historicalChart: some View {
         let bars = chartView == .bars ? self.bars : []
         let legend = chartView == .bars ? DayBars.legend(bars: bars, metric: metric) : []
-        UsageChartTooltipLayer { showsTooltip in
-        DashCard(
-            "Token Usage",
-            subtitle: (is3D || isHeatmap)
-                ? "Full year"
-                : (stackBy == .model ? "Stacked by model" : "Stacked by agent"),
-            trailing: { toggles }
-        ) {
-            togglesRow
-            TokenUsageRow(stats: stats)
-            if is3D {
-                // Year grid over the same client slice; sized to match the 2D
-                // legend + chart + axis block so the card doesn't jump.
-                ContributionGraph3D(grid: buildGrid(year: gridYear, perDayMap: stats.perDayMap))
-                    .frame(height: 196)
-            } else if isHeatmap {
-                // Shorter than the 3D slot (196) — the flat grid's own
-                // content is ~109pt tall; round 2 narrows its top/bottom
-                // whitespace instead of matching 3D's height (design call,
-                // costs a card-height jump when toggling from Bars/3D).
-                ContributionHeatmap(
-                    grid: buildGrid(year: gridYear, perDayMap: stats.perDayMap), metric: metric,
-                    year: gridYear)
-                    .frame(height: 130)
-                    .panelCrossfade(metricRaw)
-            } else {
-                legendView(legend)
-                UsageBarsChart(
-                    bars: bars, metric: metric, metricRaw: metricRaw,
-                    stackByRaw: stackByRaw, showsTooltip: showsTooltip)
-                HStack {
-                    axisLabel(bars.first?.date)
-                    Spacer()
-                    axisLabel(bars.last?.date)
+        return UsageChartTooltipLayer { showsTooltip in
+            DashCard(
+                "Token Usage",
+                subtitle: (is3D || isHeatmap)
+                    ? "Full year"
+                    : (stackBy == .model ? "Stacked by model" : "Stacked by agent"),
+                trailing: { chartMenu }
+            ) {
+                togglesRow
+                TokenUsageRow(stats: stats)
+                if is3D {
+                    // Year grid over the same client slice; sized to match the 2D
+                    // legend + chart + axis block so the card doesn't jump.
+                    ContributionGraph3D(grid: buildGrid(year: gridYear, perDayMap: stats.perDayMap))
+                        .frame(height: 196)
+                } else if isHeatmap {
+                    // Shorter than the 3D slot (196) — the flat grid's own
+                    // content is ~109pt tall; round 2 narrows its top/bottom
+                    // whitespace instead of matching 3D's height (design call,
+                    // costs a card-height jump when toggling from Bars/3D).
+                    ContributionHeatmap(
+                        grid: buildGrid(year: gridYear, perDayMap: stats.perDayMap), metric: metric,
+                        year: gridYear)
+                        .frame(height: 130)
+                        .panelCrossfade(metricRaw)
+                } else {
+                    UsageBarsChart(
+                        bars: bars, metric: metric, metricRaw: metricRaw,
+                        stackByRaw: stackByRaw, showsTooltip: showsTooltip)
+                    HStack {
+                        axisLabel(bars.first?.date)
+                        Spacer()
+                        axisLabel(bars.last?.date)
+                    }
+                    legendView(legend)
                 }
             }
-        }
-        .panelSwitchAnimation("\(chartViewRaw)|\(stackByRaw)|\(metricRaw)")
+            .panelSwitchAnimation("\(chartViewRaw)|\(stackByRaw)|\(metricRaw)")
         }
     }
 
     // MARK: - Header toggles
 
-    /// The Bars/Heatmap/3D view switch rides the header; the bar-only
-    /// stacking toggle and the shared metric toggle get their own slim row
-    /// below — stacked in the header they made it three rows tall and left
-    /// the card top mostly whitespace, and all three don't fit beside the
-    /// title without wrapping.
-    private var toggles: some View {
-        picker(selection: $chartViewRaw, options: [
-            (ChartView.bars.rawValue, "Bars"),
-            (ChartView.heatmap.rawValue, "Heatmap"),
-            (ChartView.threeD.rawValue, "3D"),
+    private var chartMenu: some View {
+        Menu {
+            Picker("Chart", selection: $chartViewRaw) {
+                ForEach(ChartView.allCases, id: \.self) { view in
+                    Text(view.label.localized).tag(view.rawValue)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            if chartView == .trend {
+                Image(systemName: "chart.xyaxis.line")
+                    .frame(width: 24, height: 20)
+            } else {
+                Text(chartView.label.localized)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(chartView == .trend ? .hidden : .visible)
+        .fixedSize()
+        .help("Chart".localized + " (⌘G)")
+        .accessibilityLabel("Chart")
+        .accessibilityValue(chartView.label.localized)
+    }
+
+    private var metricPicker: some View {
+        picker(selection: $metricRaw, options: [
+            (ChartMetric.tokens.rawValue, "Tokens"), (ChartMetric.cost.rawValue, "Price"),
         ])
     }
 
@@ -171,9 +231,7 @@ struct UsageChartCard: View {
                         (StackBy.model.rawValue, "Model"), (StackBy.agent.rawValue, "Agent"),
                     ])
                 }
-                picker(selection: $metricRaw, options: [
-                    (ChartMetric.tokens.rawValue, "Tokens"), (ChartMetric.cost.rawValue, "Price"),
-                ])
+                metricPicker
             }
         }
     }
