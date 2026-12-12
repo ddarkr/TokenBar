@@ -408,6 +408,8 @@ These runs prove graph publication, not GUI appearance or sustained resource acc
 
 ### Incremental source synchronization experiment
 
+The [live Codex append regression](../../crates/syrtis_core/src/store_query_index_tests.rs) advances the file after fingerprint capture on both initial and incremental reads. It checks the first report, exact resume offset, once-only catch-up and rollback on a rewritten prefix, truncation or a growing unterminated record.
+
 Existing same-identity Claude／Codex primary-file changes reuse the previous exact scope's immutable source references and recollect only the changed primaries. Permanent fixtures cover Report／LocalClients parity, copied duplicates, multiple changed files, stale and mismatched scopes, sibling fallback, incomplete Codex reads, Claude same-key corrections and retained facts after truncation／deletion. Manifest fixtures cover sampled content changes with preserved mtime／size, immutable pre-ingestion baselines, late writes, missing／replaced files, WAL changes, retained-history drift and bounded-plan overflow. The actual C ABI regression also exercises a write after targeted ingestion and observes it only in the next capture.
 
 A fresh release C ABI smoke over isolated synthetic roots preserved exact totals through append (348 → 446 tokens), same-key correction (506 tokens), new-source discovery and source deletion (624 tokens). Graph／hourly／models／Agents matched authoritative ingestion; clock-only rate expiry returned zero, and an incomplete Codex write failed without invalidating the last-good scope. No provider request or Keychain access was used.

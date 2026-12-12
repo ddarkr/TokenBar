@@ -1137,7 +1137,12 @@ impl SourceMessageCache {
             }
             // Fingerprint the exact primary and sibling set again before publish.
             // A failed/incomplete source read cannot remove the last good rows.
-            if !fingerprint_is_current(path,&fingerprint) {
+            let verified = fingerprint_is_current(path, &fingerprint)
+                || (identity.namespace == ClientId::Codex.as_str()
+                    && writer.codex_incremental.as_ref().is_some_and(|resume| {
+                        verified_codex_growth(path, &fingerprint, resume)
+                    }));
+            if !verified {
                 return Err("source message cache source changed during ingestion".to_string());
             }
             // Changed-source queries and subsequent warm reads share one
@@ -1407,6 +1412,22 @@ impl SourceMessageCache {
             Ok(entries)
         }).expect("valid sandboxed source cache")
     }
+}
+
+/// Only a complete resumable Codex prefix can survive concurrent growth.
+/// Keep the original size and digest so the next scan consumes the suffix.
+fn verified_codex_growth(
+    path: &Path,
+    fingerprint: &SourceFingerprint,
+    resume: &CodexIncrementalCache,
+) -> bool {
+    fingerprint.related_files.is_empty()
+        && fingerprint.size > 0
+        && resume.consumed_offset == fingerprint.size
+        && resume.ends_with_newline
+        && resume.prefix_hash == fingerprint.content_hash
+        && path.metadata().is_ok_and(|meta| meta.len() > fingerprint.size)
+        && codex_prefix_matches(path, resume)
 }
 
 fn fingerprint_is_current(path: &Path, fingerprint: &SourceFingerprint) -> bool {

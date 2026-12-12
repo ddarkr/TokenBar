@@ -3801,30 +3801,40 @@ pub(crate) fn stage_codex(
             query, cache, identity, path, metadata, "codex", index, 0, false, headless,
         );
     }
-    let append = cached.as_ref().filter(|metadata| {
+    let Some(fingerprint) = fingerprint else {
+        if std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            if let Some(history) = cache.retention_metadata(identity, path)? {
+                query.observe_cache(path, &history, "codex", index, false)?;
+            }
+            return Ok(());
+        }
+        return Err("Codex source fingerprint unavailable; previous scope retained".into());
+    };
+    stage_codex_capture(
+        query, cache, path, index, headless, cached.as_ref(), fingerprint,
+    )
+}
+
+fn stage_codex_capture(
+    query: &QueryState,
+    cache: &mut SourceMessageCache,
+    path: &Path,
+    index: usize,
+    headless: bool,
+    cached: Option<&CachedSourceMetadata>,
+    fingerprint: SourceFingerprint,
+) -> Result<(), String> {
+    let identity = CacheIdentity::for_client(ClientId::Codex);
+    let append = cached.filter(|metadata| {
         metadata.codex_incremental.as_ref().is_some_and(|state| {
-            fingerprint
-                .as_ref()
-                .is_some_and(|fingerprint| fingerprint.size > state.consumed_offset)
+            fingerprint.size > state.consumed_offset
                 && crate::message_cache::codex_prefix_matches(path, state)
         })
     });
     if let Some(metadata) = append {
         query.observe_cache(path, metadata, "codex", index, false)?;
-    }
-    // Absent rollouts keep durable facts via the observed cohort above (when
-    // the append candidate exists) or the last-good generation retained in
-    // the store. Present-but-unreadable sources fail closed in the parse.
-    if fingerprint.is_none()
-        && std::fs::symlink_metadata(path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        if append.is_none() {
-            if let Some(history) = cache.retention_metadata(identity, path)? {
-                query.observe_cache(path, &history, "codex", index, false)?;
-            }
-        }
-        return Ok(());
     }
     let mut scratch = format!("codex-parse-{index}");
     let mut turn_ids = sessions::codex::CodexForkTurnIds::default();
@@ -3836,8 +3846,9 @@ pub(crate) fn stage_codex(
         );
     }
     let parse = |scratch: &str, offset, state, turn_ids: &mut sessions::codex::CodexForkTurnIds| {
-        sessions::codex::visit_codex_file_incremental(
+        sessions::codex::visit_codex_capture(
             path,
+            &fingerprint,
             offset,
             state,
             turn_ids,
@@ -3888,29 +3899,14 @@ pub(crate) fn stage_codex(
     if !outcome.parse_succeeded && query.pending_mode.get() != SelectionMode::UnifiedCompatibility {
         return Err("Codex source parse incomplete; previous scope retained".into());
     }
-    let after = match fingerprint {
-        Some(fingerprint) => {
-            if !matches!(
-                SourceFingerprint::check_path(path, Some(&fingerprint)),
-                Some(crate::message_cache::FingerprintStatus::Unchanged)
-            ) {
-                return Err(
-                    "Codex source changed during ingestion; previous generation retained".into(),
-                );
-            }
-            fingerprint
-        }
-        None => return Err("Codex source fingerprint unavailable; previous scope retained".into()),
-    };
-    let cacheable = outcome.parse_succeeded
-        && !outcome.unresolved_model_events
-        && after.size == outcome.consumed_offset;
+    // The transaction verifies the complete captured hash before publication.
+    let cacheable = outcome.parse_succeeded && !outcome.unresolved_model_events;
     let incremental = if cacheable {
         crate::message_cache::build_codex_incremental_cache_with_prefix_hash(
             path,
             outcome.consumed_offset,
             outcome.state,
-            after.content_hash,
+            fingerprint.content_hash,
         )
     } else {
         None
@@ -3919,7 +3915,7 @@ pub(crate) fn stage_codex(
     let metadata = cache.write_source(
         identity,
         path,
-        after,
+        fingerprint,
         None,
         append,
         incremental,
