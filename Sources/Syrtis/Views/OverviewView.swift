@@ -1,12 +1,7 @@
 import SwiftUI
 import TokenBarCore
 
-/// The usage stack. Leads with the chart, then the live-session trace and the
-/// model breakdown.
-///
-/// Quota lives in its own lens as of 2026-08-17 — the window card and the
-/// Agent-limits card answer one question at two scales, and keeping them here
-/// while the window history sat elsewhere split one subject across two places.
+/// Chart first, then subscription highlights and the detailed cards.
 struct OverviewView: View {
     let payload: UsagePayload
     /// The active tab's client slice (all present clients on Overview).
@@ -38,18 +33,18 @@ struct OverviewView: View {
     /// rather than saving anything.
     var windowCurves: [String: [QuotaSample]] = [:]
     var agentUsage: AgentUsagePayload?
+    var setup: OnboardingSetupCards?
 
     @AppStorage(OverviewCard.hiddenKey) private var hiddenCardsRaw = ""
     @AppStorage("tokenbar.limits.enabled") private var limitsEnabled = true
 
     var body: some View {
         VStack(spacing: NativeDesign.spacing) {
-            // Quota cards moved to the Quota lens (2026-08-17): the window card
-            // and the Agent-limits card answer the same question at two scales,
-            // and having them here while the window history lived elsewhere
-            // split one subject across two lenses. Overview keeps usage.
             ForEach(OverviewCard.visible(hiddenRaw: hiddenCardsRaw), id: \.self) { card in
                 self.card(card)
+                if card == .chart {
+                    setup
+                }
             }
         }
     }
@@ -72,6 +67,8 @@ struct OverviewView: View {
                     today: stats.perDayMap[Format.todayKey()].map {
                         (tokens: $0.tokens, cost: $0.cost)
                     })
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 6)
             }
         case .limits:
             // Back on Overview as of 2026-08-17. Moving it to the Quota lens

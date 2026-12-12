@@ -1,16 +1,9 @@
 import SwiftUI
 import TokenBarCore
 
-/// Client tab row (Overview + one tab per present client), port of
-/// DashboardTabs.tsx: horizontal scroll, active tab kept in view. SVG agent
-/// icons arrive in a later phase — tabs show a brand-color disc with the
-/// client's initial, the registry fallback the web app uses for icon-less
-/// agents.
-///
-/// Client tabs are drag-reorderable in place; the drop writes the same
-/// `tabOrderKey` the settings list and the quota cards share. Overview is
-/// pinned first — it is neither draggable nor a drop target, so no drag can
-/// move a client ahead of it.
+/// Scrollable client tabs in the dashboard's client-picker popover.
+/// Dragging a client writes the same order used by Settings and quota cards.
+/// The pinned all-clients tab is outside the drag and drop order.
 struct DashboardTabs: View {
     /// Clients currently visible in the row.
     let clients: [String]
@@ -44,14 +37,10 @@ struct DashboardTabs: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
-                    tab(id: "overview", label: "Overview".localized, color: nil, index: 1)
+                    tab(id: ClientTray.overviewTab, label: "All clients".localized, index: 1)
                     ForEach(Array(clients.enumerated()), id: \.element) { i, id in
-                        let style = ClientRegistry.style(id)
-                        tab(
-                            id: id, label: ClientRegistry.tabLabel(id),
-                            color: style.color, index: i + 2)
-                            // Only client tabs publish a frame, so Overview can
-                            // never be picked as a drop target.
+                        tab(id: id, label: ClientRegistry.tabLabel(id), index: i + 2)
+                            // Only client tabs publish a frame as drop targets.
                             .background(
                                 GeometryReader { geo in
                                     Color.clear.preference(
@@ -81,6 +70,7 @@ struct DashboardTabs: View {
                 // Let a plain vertical mouse wheel scroll this horizontal row.
                 .background(HorizontalWheelScroll())
             }
+            .onAppear { proxy.scrollTo(active, anchor: nil) }
             .onChange(of: active) { _, next in
                 if reduceMotion {
                     proxy.scrollTo(next, anchor: nil)
@@ -93,13 +83,14 @@ struct DashboardTabs: View {
         }
     }
 
-    private func tab(id: String, label: String, color: String?, index: Int) -> some View {
+    private func tab(id: String, label: String, index: Int) -> some View {
         Button {
             active = id
         } label: {
             HStack(spacing: 5) {
-                if color != nil {
+                if id != ClientTray.overviewTab {
                     AgentIconView(clientId: id, size: 14)
+                        .accessibilityHidden(true)
                 }
                 Text(label)
                     .font(active == id ? NativeDesign.bodyFont.weight(.semibold) : NativeDesign.bodyFont)

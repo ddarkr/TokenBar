@@ -1,79 +1,49 @@
 import SwiftUI
 import TokenBarCore
 
-/// The all-agent Overview's opening statement: which subscription is closest to
-/// running out, and whether anything else needs looking at.
-///
-/// Prose rather than another card. Since 2026-08-17 the limits card sits in
-/// this lens again, directly below, so this line and that card do overlap on
-/// "which subscription is tightest" — deliberately: one sentence is faster to
-/// read than ten bars are to scan, and the reader who wants the bars has them
-/// immediately underneath. Both are individually hideable from Overview, which
-/// is what makes the overlap the user's call rather than ours.
+/// Today's local usage and the most relevant subscription windows in Overview.
 struct QuotaSummaryLine: View {
+    @Environment(\.colorScheme) private var scheme
+    private var warning: Color {
+        scheme == .dark ? .orange : Color(hex: "#923B00")
+    }
+
     let summary: QuotaSummary?
-    /// False while the first quota fetch is outstanding. `summary == nil` alone
-    /// cannot tell "still asking" from "asked and nothing reported a window",
-    /// and only the second may be stated.
+    /// False until the first quota fetch settles.
     var attempted = true
     /// Today's totals, or nil on a day with no recorded usage yet.
     var today: (tokens: Int64, cost: Double)?
 
-    /// Label column width. Fixed so the three rows align, and wide enough for
-    /// the longest label in both shipped languages.
-    private static let labelWidth: CGFloat = 62
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 10) {
+            PanelDivider()
+                .padding(.bottom, 2)
+
+            if let today {
+                todayRow(tokens: today.tokens, cost: today.cost)
+            }
             if let summary {
                 tightestRow(summary)
-                // "Every measured window", not "every window". The count
-                // guards against speaking with nothing checked, but it cannot
-                // make the sentence true of the windows that were skipped: with
-                // four windows and one measurable, the old wording vouched for
-                // three nobody looked at. Scoping the claim to what was
-                // measured is honest at any coverage, and dropping the line
-                // whenever coverage is partial would hide it most of the time —
-                // the historical basis is per window and often still learning.
-                //
-                // Gated on `paceCheckedWindows` as well as on there being
-                // other windows: with pace off, or while the historical basis
-                // is still learning, `compute` returns nil for every window and
-                // `burning` is nil because nothing was asked, not because
-                // nothing was wrong. Printing the reassurance then states a
-                // guarantee that was never evaluated.
-                //
-                // A slot that is empty whenever nothing is wrong teaches the
-                // user to ignore it, and on this data it is empty nearly
-                // always — every window measured runs 3.5 to 68 points under
-                // its expected line. Inverting it costs nothing and turns the
-                // most reliable fact here into something worth reading.
                 if let burning = summary.burning {
                     burnRow(burning)
                 } else if summary.otherWindows > 0, summary.paceCheckedWindows > 0 {
-                    row(label: "Pace", tint: .secondary) {
+                    // The fold can omit unmeasurable windows, so this applies
+                    // only to windows it actually checked.
+                    HStack(spacing: 8) {
+                        Image(systemName: "gauge.with.dots.needle.50percent")
+                            .frame(width: 18)
+                            .accessibilityHidden(true)
                         Text("Every measured window is under its expected pace")
-                            .font(NativeDesign.detailFont)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
-                }
-                if let today {
-                    row(label: "Today", tint: .secondary) {
-                        // `money`, not `usdOrBelowCent`: the latter handles
-                        // only the sub-cent half. A day of entirely unpriced
-                        // models sums to exactly zero, so "5.2K tokens · $0.00"
-                        // — the case the first version of this comment claimed
-                        // to have fixed — survived it untouched.
-                        Text(verbatim: "%@ tokens".localized(
-                            Format.compactTokens(today.tokens)) + " · "
-                            + Format.money(tokens: today.tokens, cost: today.cost))
-                            .font(NativeDesign.bodyFont)
-                    }
+                    .font(NativeDesign.detailFont)
+                    .foregroundStyle(.secondary)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text("Pace"))
+                    .accessibilityValue(Text("Every measured window is under its expected pace"))
                 }
             } else if attempted {
                 Text("No subscription is reporting a usage window right now.")
-                    .font(NativeDesign.bodyFont)
+                    .font(NativeDesign.detailFont)
                     .foregroundStyle(.secondary)
             } else {
                 LoadingLine(title: "Checking agent limits…")
@@ -81,44 +51,30 @@ struct QuotaSummaryLine: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(NativeDesign.cardPadding)
-        .glassCard()
     }
 
-    /// A label and its value, stacked rather than run together in one sentence.
-    ///
-    /// The flowing version wrapped mid-unit — "3 小時 23" then "分 後重置" — and
-    /// there is no way to forbid that for a paragraph on a narrow popover:
-    /// Chinese breaks between any two characters. Splitting each statement into
-    /// short fragments keeps every one of them under a line, which is a layout
-    /// the width cannot break rather than a plea that it will not.
-    @ViewBuilder
-    private func row(
-        label: String, tint: HierarchicalShapeStyle, @ViewBuilder value: () -> some View
-    ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label.localized)
-                .font(NativeDesign.detailFont)
-                .foregroundStyle(tint)
-                .frame(width: Self.labelWidth, alignment: .leading)
-                .fixedSize()
-            VStack(alignment: .leading, spacing: 1) { value() }
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private func todayRow(tokens: Int64, cost: Double) -> some View {
+        let count = Format.tokens(tokens: tokens, cost: cost)
+        let amount = Format.money(tokens: tokens, cost: cost)
+        let details = "%@ tokens".localized(count) + " · " + amount
+
+        return HStack(alignment: .firstTextBaseline) {
+            Text("Today")
+                .font(NativeDesign.sectionFont)
+            Spacer(minLength: 8)
+            Text(verbatim: "\(count) · \(amount)")
+                .font(NativeDesign.bodyFont.weight(.semibold).monospacedDigit())
+                .multilineTextAlignment(.trailing)
         }
+        .contentShape(Rectangle())
+        .help(details)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Today"))
+        .accessibilityValue(Text(verbatim: details))
     }
 
-    /// Who the tightest window belongs to, qualified by account when the client
-    /// has more than one.
-    ///
-    /// This line answers "of everything you are subscribed to, what is closest
-    /// to running out". With two accounts of one client, the client's display
-    /// name alone cannot answer it — two subscriptions offering the same card,
-    /// or sitting on the same plan, rendered an identical line, so the reader
-    /// learned which client is about to run out but not which subscription.
-    ///
-    /// A named function rather than a `let` inside the body so the composed
-    /// string is assertable: `M3-k` covers the label's derivation, but a gate
-    /// that stops at the derivation cannot see this line drop it again.
+    /// Include the account in the headline so two subscriptions for the same
+    /// client can still be distinguished.
     static func tightestName(_ summary: QuotaSummary) -> String {
         let style = ClientRegistry.style(summary.tightestClient)
         let account = AccountIdentity(
@@ -129,33 +85,24 @@ struct QuotaSummaryLine: View {
 
     private func tightestRow(_ summary: QuotaSummary) -> some View {
         let name = Self.tightestName(summary)
-        // Reset text comes from the same helper the quota cards use, so the
-        // countdown here cannot drift from the one shown next to the bar.
+        let status = "%lld%% left".localized(Int(summary.remainingPercent.rounded()))
         let reset = summary.resetsAt.flatMap { UsagePace.resetText(for: $0) }
-        return row(label: "Tightest", tint: .secondary) {
-            Text(verbatim: "\(name) · \(summary.tightestLabel.localized)")
-                .font(NativeDesign.bodyFont.weight(.semibold))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(verbatim: [
-                "%lld%% left".localized(Int(summary.remainingPercent.rounded())),
-                reset,
-            ].compactMap(\.self).joined(separator: " · "))
-                .font(NativeDesign.bodyFont)
-                .foregroundStyle(.secondary)
-            if summary.otherWindows > 0 {
-                Text(othersText(summary))
-                    .font(NativeDesign.detailFont)
-                    .foregroundStyle(.tertiary)
-            }
+        let others = summary.otherWindows > 0 ? othersText(summary) : nil
+        let tint: Color = switch QuotaColorLevel(remaining: summary.remainingPercent) {
+        case .normal: .syrtisAccent
+        case .warning: warning
+        case .critical: .red
         }
+        return quotaRow(
+            client: summary.tightestClient,
+            name: name,
+            role: "Tightest",
+            status: status,
+            tint: tint,
+            details: [summary.tightestLabel.localized, reset, others])
     }
 
-    /// Who is burning fastest, qualified by account the same way
-    /// `tightestName` is — see that function's doc comment for why a bare
-    /// client name cannot answer this with two accounts of one client.
-    ///
-    /// A named function for the same reason `tightestName` is one: `M3-n`
-    /// asserts the composed string directly rather than only the view body.
+    /// Use the same account-qualified headline for the pace warning.
     static func burnName(_ burning: BurnWarning) -> String {
         let style = ClientRegistry.style(burning.clientId)
         let account = AccountIdentity(
@@ -164,23 +111,42 @@ struct QuotaSummaryLine: View {
         return [style.displayName, account].compactMap(\.self).joined(separator: " ")
     }
 
-    /// The rate line. Amber rather than red: being ahead of schedule is worth
-    /// naming, but it is a projection, and `AgentLimitsCard` owns the actual
-    /// warning thresholds.
     private func burnRow(_ burning: BurnWarning) -> some View {
-        let name = Self.burnName(burning)
-        let tail = [burning.riskText, burning.etaText].compactMap(\.self).first
-        return row(label: "Burning fastest", tint: .secondary) {
-            Text(verbatim: "\(name) · \(burning.label.localized)")
+        quotaRow(
+            client: burning.clientId,
+            name: Self.burnName(burning),
+            role: "Burning fastest",
+            status: "%lld%% ahead of pace".localized(Int(burning.aheadPercent.rounded())),
+            tint: warning,
+            details: [burning.label.localized, burning.riskText ?? burning.etaText])
+    }
+
+    private func quotaRow(
+        client: String, name: String, role: String, status: String, tint: Color, details: [String?]
+    ) -> some View {
+        let title = role.localized + " · " + name
+        let detailText = details.compactMap { $0 }.joined(separator: "\n")
+
+        return HStack(spacing: 8) {
+            AgentIconView(clientId: client, size: 18)
+                .accessibilityHidden(true)
+            Text(verbatim: name)
                 .font(NativeDesign.bodyFont.weight(.medium))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(verbatim: [
-                "%lld%% ahead of pace".localized(Int(burning.aheadPercent.rounded())),
-                tail,
-            ].compactMap(\.self).joined(separator: " · "))
-                .font(NativeDesign.detailFont)
-                .foregroundStyle(.orange)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(verbatim: status)
+                .font(NativeDesign.bodyFont.weight(.semibold).monospacedDigit())
+                .foregroundStyle(tint)
+                .multilineTextAlignment(.trailing)
+                .layoutPriority(1)
         }
+        .frame(minHeight: 20)
+        .contentShape(Rectangle())
+        .help([title, status, detailText].joined(separator: "\n"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityValue(Text(verbatim: status))
+        .accessibilityHint(Text(verbatim: detailText))
     }
 
     private func othersText(_ summary: QuotaSummary) -> String {

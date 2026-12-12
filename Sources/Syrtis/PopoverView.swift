@@ -2,8 +2,7 @@ import AppKit
 import SwiftUI
 import TokenBarCore
 
-/// Popover root: view-switch row + lens router over a shared DashboardModel.
-/// Per-client tabs join in a later phase.
+/// Dashboard chrome and lens router over a shared DashboardModel.
 struct PopoverView: View {
     private let routeMemory: StatusItemRouteMemory
 
@@ -32,13 +31,11 @@ struct PopoverView: View {
     private var tokensPerMin: Double? { model.liveRate }
     /// True while Cmd has been held alone for a beat — shows shortcut pins.
     @State private var cmdHeld = false
+    @State private var showingClients = false
     @State private var keyMonitor: Any?
     @State private var flagsMonitor: Any?
     @State private var cmdHintTask: Task<Void, Never>?
-    // Round 6 audit 2: matches the sibling `activeViewRaw` default below —
-    // `ChartView.bars.rawValue`, not the bare "2d" literal this used to
-    // duplicate.
-    @AppStorage("tokenbar.chart.view") private var chartViewRaw = ChartView.bars.rawValue
+    @AppStorage("tokenbar.chart.view") private var chartViewRaw = ChartView.initial.rawValue
     @AppStorage(ClientTray.activeViewKey) private var activeViewRaw = AppView.overview.rawValue
     @AppStorage("tokenbar.views.hidden") private var hiddenViewsRaw = ""
     /// The window card's own selection. Rebuilding on change is what makes the
@@ -222,20 +219,11 @@ struct PopoverView: View {
             if BridgeBuild.isActive && !bridgeDismissed {
                 bridgeBanner
             }
-            // WHO axis: capsule client pills. WHAT axis below: a tracked lens
-            // switch. Distinct treatments so the two choices never read as one.
-            if !displayClients.isEmpty {
-                DashboardTabs(
-                    clients: displayClients,
-                    presentClients: presentTabClients,
-                    active: clientTab, kbdHints: cmdHeld)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-            }
-            ViewSwitch(active: activeView, views: visibleViews)
-                .padding(.horizontal, 12)
+            ViewSwitch(
+                active: Binding(get: { effectiveView }, set: { activeView.wrappedValue = $0 }),
+                views: visibleViews)
+                .padding(.horizontal, 14)
                 .padding(.bottom, 10)
-            PanelDivider()
             GeometryReader { viewport in
                 ScrollView {
                     content
@@ -243,11 +231,11 @@ struct PopoverView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(OverlayScrollerEnforcer())
                 }
-                // The chrome above (header, glass nav rows, divider) is the
+                // The chrome above (header, glass navigation, divider) is the
                 // floating control layer; this ScrollView is the scrolling
                 // content layer. The VStack already keeps them separate —
                 // chrome never scrolls — so only the edge needs dressing:
-                // lens content softens as it slides under the divider on
+                // lens content softens as it slides under the navigation on
                 // 26+, untouched below. Heights, lifetimes and the per-lens
                 // `.id` reset below are unchanged.
                 .modifier(LensScrollEdge())
@@ -269,21 +257,6 @@ struct PopoverView: View {
                 // Calm lens swap: short opacity only, no scale/slide travel.
                 // Honors reduce motion without a separate timer or branch.
                 .transition(.opacity)
-            }
-            // Keep pending and failure states distinct; never nil-as-zero.
-            if model.payload != nil, model.localError != nil || model.localPending {
-                HStack(spacing: 5) {
-                    Image(systemName: model.localError == nil ? "clock" : "exclamationmark.triangle")
-                        .foregroundStyle(model.localError == nil ? Color.secondary : Color.orange)
-                    Text(model.localError == nil ? "Checking local usage…" : "Local usage could not be refreshed.")
-                        .font(NativeDesign.detailFont)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .help(model.localError ?? "")
-                .padding(.horizontal, 12)
-                .padding(.bottom, 4)
             }
             PanelDivider()
             footer
@@ -382,9 +355,7 @@ struct PopoverView: View {
         }
         // Reset a stale persisted tab whenever the displayed client set changes,
         // so a saved client id that no longer exists (or that the user just hid)
-        // can't strand the dashboard on an empty slice with no visible tab row
-        // to return to Overview. Attached to the always-present root, not the
-        // tab row (which is hidden when only one client is present). TWO signals
+        // can't strand the dashboard on an empty slice. Two signals
         // are needed:
         //   - presentClients (initial: true): the LOAD signal. When every client
         //     is hidden, displayClients stays [] across the nil->loaded
@@ -438,23 +409,75 @@ struct PopoverView: View {
     // MARK: - Sections
 
     private var header: some View {
-        HStack(spacing: 6) {
-            BrandMark()
-                .frame(width: 17, height: 17)
-                .accessibilityHidden(true)
-            Text("Σύρτις")
-                .font(.syrtisWordmark(size: 15))
-                .foregroundStyle(Color.syrtisAccent)
-                .lineLimit(1)
-                .layoutPriority(1)
-            Spacer()
-            liveRateBadge
-                .layoutPriority(1)
-            yearMenu
-            refreshButton
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                BrandMark()
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                Text(verbatim: "Σύρτις")
+                    .font(.syrtisWordmark(size: 18))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.syrtisAccent, Color.syrtisAccent)
+            .fixedSize()
+            Spacer(minLength: 8)
+            clientPicker
+            Button {
+                openSettingsWindow(from: NSApp.keyWindow)
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+                    .navigationGlass(cornerRadius: 16)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Settings")
+            .help("Settings")
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.top, 14)
+        .padding(.bottom, 12)
+    }
+
+    private var clientPicker: some View {
+        let isAllClients = activeTab == ClientTray.overviewTab
+        let label = isAllClients ? "All clients".localized : ClientRegistry.tabLabel(activeTab)
+        return Button {
+            showingClients.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                if !isAllClients {
+                    AgentIconView(clientId: activeTab, size: 15)
+                        .accessibilityHidden(true)
+                }
+                Text(label)
+                    .font(NativeDesign.bodyFont.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .contentShape(Capsule())
+            .navigationGlass(cornerRadius: 16)
+        }
+        .buttonStyle(.plain)
+        .disabled(isAllClients && displayClients.isEmpty)
+        .accessibilityLabel(label)
+        .popover(isPresented: $showingClients, arrowEdge: .bottom) {
+            DashboardTabs(
+                clients: displayClients, presentClients: presentTabClients,
+                active: Binding(
+                    get: { clientTab.wrappedValue },
+                    set: {
+                        clientTab.wrappedValue = $0
+                        showingClients = false
+                    }),
+                kbdHints: cmdHeld)
+                .padding(10)
+                .frame(width: chrome.width - 32)
+        }
     }
 
     private static let restoredAgeFormatter: RelativeDateTimeFormatter = {
@@ -484,7 +507,7 @@ struct PopoverView: View {
                 .pickerStyle(.inline)
                 .labelsHidden()
             } label: {
-                Text((model.year ?? "All").localized)
+                Text((model.year ?? "All years").localized)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -692,57 +715,48 @@ struct PopoverView: View {
             let turnClientIds = Self.supportedTurnClients(clientIds)
             switch effectiveView {
             case .overview:
-                VStack(spacing: 0) {  // onboarding containers carry their own gap
-                    // Only on the global tab: a single client's usage is
-                    // already known whose subscription it belongs to, so
-                    // there is nothing here for that tab to onboard.
-                    if activeTab == ClientTray.overviewTab {
-                        OnboardingSetupCards(
-                            // Every present agent, hidden tabs included: the
-                            // card asks which ones get a tab.
-                            presentClients: presentTabClients,
-                            modelReport: model.modelReport, agentUsage: model.agentUsage)
-                    }
-                    OverviewView(
-                        payload: payload, clientIds: clientIds, stats: activeStats,
-                        modelReport: model.modelReport, modelLoading: model.modelLoading,
-                        colors: model.colors,
-                        trace: model.trace,
-                        singleClient: singleClient,
-                        hasLocalUsage: clientIds.contains { model.stats?.presentClients.contains($0) == true },
-                        year: model.year,
-                        hidden: ClientRegistry.hiddenTabClients(ClientRegistry.parseIdSet(hiddenRaw)),
-                        // The user's own pace mode, not the fold's default. Leaving
-                        // it out meant the summary always projected Historically
-                        // while the card beside it obeyed the setting — and with
-                        // pace off, the card hid its marker while the summary kept
-                        // naming a fastest burner. `compute` returns nil for `.off`,
-                        // so passing the real mode suppresses the line too.
-                        // The same union `ClientRegistry.quotaExcludedClients()`
-                        // forms for the tray, built from observed values here. `QuotaSummaryFold` documents
-                        // that it reuses `QuotaResolver` so this sentence and the
-                        // menu bar can never name different subscriptions — but the
-                        // shared function was being handed different arguments, so
-                        // a client hidden only from Agent limits was excluded by
-                        // the tray and named by this line. Since the limits card
-                        // stopped drawing that client's row, the sentence pointed
-                        // at something no longer below it.
-                        quotaSummary: QuotaSummaryFold.build(
-                            payload: model.agentUsage,
-                            excluding: ClientRegistry.quotaExcludedClients(
-                                tabHidden: ClientRegistry.parseIdSet(hiddenRaw),
-                                limitsHidden: ClientRegistry.parseIdSet(limitsHiddenRaw)),
-                            paceMode: PaceMode(rawValue: paceModeRaw) ?? .historical),
-                        usageAttempted: model.agentUsageAttempted,
-                        // The FOURTH statement of this gate, and the one that made
-                        // the previous fix inert: the Overview lens is fed here, so
-                        // removing the gate at the Quota lens' call site below and
-                        // inside `OverviewView` left this one still handing a client
-                        // tab an empty map. The rule was written in four places and
-                        // reconciled in three.
-                        windowCurves: model.windowCurves,
-                        agentUsage: model.agentUsage)
-                }
+                OverviewView(
+                    payload: payload, clientIds: clientIds, stats: activeStats,
+                    modelReport: model.modelReport, modelLoading: model.modelLoading,
+                    colors: model.colors,
+                    trace: model.trace,
+                    singleClient: singleClient,
+                    hasLocalUsage: clientIds.contains { model.stats?.presentClients.contains($0) == true },
+                    year: model.year,
+                    hidden: ClientRegistry.hiddenTabClients(ClientRegistry.parseIdSet(hiddenRaw)),
+                    // The user's own pace mode, not the fold's default. Leaving
+                    // it out meant the summary always projected Historically
+                    // while the card beside it obeyed the setting — and with
+                    // pace off, the card hid its marker while the summary kept
+                    // naming a fastest burner. `compute` returns nil for `.off`,
+                    // so passing the real mode suppresses the line too.
+                    // The same union `ClientRegistry.quotaExcludedClients()`
+                    // forms for the tray, built from observed values here. `QuotaSummaryFold` documents
+                    // that it reuses `QuotaResolver` so this sentence and the
+                    // menu bar can never name different subscriptions — but the
+                    // shared function was being handed different arguments, so
+                    // a client hidden only from Agent limits was excluded by
+                    // the tray and named by this line. Since the limits card
+                    // stopped drawing that client's row, the sentence pointed
+                    // at something no longer below it.
+                    quotaSummary: QuotaSummaryFold.build(
+                        payload: model.agentUsage,
+                        excluding: ClientRegistry.quotaExcludedClients(
+                            tabHidden: ClientRegistry.parseIdSet(hiddenRaw),
+                            limitsHidden: ClientRegistry.parseIdSet(limitsHiddenRaw)),
+                        paceMode: PaceMode(rawValue: paceModeRaw) ?? .historical),
+                    usageAttempted: model.agentUsageAttempted,
+                    // The FOURTH statement of this gate, and the one that made
+                    // the previous fix inert: the Overview lens is fed here, so
+                    // removing the gate at the Quota lens' call site below and
+                    // inside `OverviewView` left this one still handing a client
+                    // tab an empty map. The rule was written in four places and
+                    // reconciled in three.
+                    windowCurves: model.windowCurves,
+                    agentUsage: model.agentUsage,
+                    setup: activeTab == ClientTray.overviewTab ? OnboardingSetupCards(
+                        presentClients: presentTabClients,
+                        modelReport: model.modelReport, agentUsage: model.agentUsage) : nil)
             case .quota:
                 VStack(spacing: 0) {  // onboarding containers carry their own gap
                     // On every tab: this lens is where the window history reads
@@ -829,12 +843,26 @@ struct PopoverView: View {
     }
 
     private var footer: some View {
-        HStack {
-            Text(effectiveView.label)
-                .font(NativeDesign.detailFont)
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-            Spacer()
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                // The last-good payload stays visible while a refresh is pending or failed.
+                if model.payload != nil, model.localError != nil || model.localPending {
+                    HStack(spacing: 5) {
+                        Image(systemName: model.localError == nil ? "clock" : "exclamationmark.triangle")
+                            .foregroundStyle(model.localError == nil ? Color.secondary : Color.orange)
+                        Text(model.localError == nil ? "Checking local usage…" : "Local usage could not be refreshed.")
+                            .font(NativeDesign.detailFont)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .help(model.localError ?? "")
+                }
+                liveRateBadge
+            }
+            Spacer(minLength: 0)
+            yearMenu
+            refreshButton
             if let version = UpdaterService.shared.availableVersion {
                 Button {
                     UpdaterService.shared.checkForUpdates()
@@ -847,14 +875,6 @@ struct PopoverView: View {
                 .modifier(PanelFooterButton())
                 .help("A new version is ready — click to install")
             }
-            Button {
-                openSettingsWindow(from: NSApp.keyWindow)
-            } label: {
-                Image(systemName: "gearshape")
-            }
-            .controlSize(.small)
-            .modifier(PanelFooterButton())
-            .help("Settings")
             Button("Quit") {
                 NSApp.terminate(nil)
             }
@@ -862,15 +882,14 @@ struct PopoverView: View {
             .modifier(PanelFooterButton())
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
     }
 
     // MARK: - Resize handle
 
-    /// Bottom-edge grabber: drag to set the popover height. Lives in the empty
-    /// center of the footer strip (the buttons hug the edges) so it never
-    /// steals their clicks. Global coordinate space keeps the drag stable as
-    /// the popover grows under the pointer.
+    /// Bottom-edge grabber sits below the footer controls. Global coordinate
+    /// space keeps the drag stable as the popover grows under the pointer.
     private var resizeHandle: some View {
         Capsule()
             .fill(Color.primary.opacity(0.18))
@@ -900,7 +919,7 @@ struct PopoverView: View {
 
     /// The web app's Cmd shortcuts (App.tsx onKeyDown), as local NSEvent
     /// monitors scoped to the popover's key window: ⌘1-9 tabs, ⌘[/⌘] cycle,
-    /// ⌘, settings, ⌘R refresh, ⌘G cycle chart view (Bars/Heatmap/3D), ⌘W/Esc
+    /// ⌘, settings, ⌘R refresh, ⌘G cycle chart view, ⌘W/Esc
     /// close, ⌘Q quit. Holding Cmd
     /// alone for 400ms reveals the tab pins (system chords like ⌘⇧4 don't).
     private func installKeyMonitors() {
@@ -980,10 +999,6 @@ struct PopoverView: View {
             guard !refreshDisabled else { return true }
             Task { await model.refresh() }
         case "g":
-            // Round 6, FIX 1: cycle order lives on `ChartView` (bars →
-            // heatmap → 3D → bars) — not hardcoded here — so this handler
-            // never again silently drops a view out of the ⌘G cycle when a
-            // new one is added.
             chartViewRaw = ChartView(raw: chartViewRaw).next.rawValue
         default:
             return false
@@ -1008,10 +1023,10 @@ struct PopoverView: View {
     }
 }
 
-/// Soft top edge where lens content scrolls under the divider: 26+ only,
+/// Soft top edge where lens content scrolls under the navigation: 26+ only,
 /// standard transparency/contrast only. Older systems and accessible modes
 /// render the ScrollView exactly as before — no visual fallback needed, the
-/// divider alone already separates chrome from content.
+/// layout keeps the controls separate from content.
 private struct LensScrollEdge: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast

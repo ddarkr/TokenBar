@@ -286,3 +286,13 @@
 "Disk.Optimized" = "Database optimization completed.";
 "Disk.ResetDone" = "Collected usage reset.";
 "Disk.Outcome" = "Measured total: %@ before → %@ after.";
+
+/* Usage trend and dashboard navigation */
+"All clients" = "All clients";
+"More" = "More";
+"Usage trend" = "Usage trend";
+"Other" = "Other";
+"All time" = "All time";
+"No token counts in this range." = "No token counts in this range.";
+"No cost data in this range." = "No cost data in this range.";
+"%lld weeks" = "%lld weeks";

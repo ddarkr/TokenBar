@@ -710,3 +710,13 @@
 "Disk.Optimized" = "資料庫最佳化完成。";
 "Disk.ResetDone" = "已重設收集的用量。";
 "Disk.Outcome" = "實測總用量：操作前 %@ → 操作後 %@。";
+
+/* Usage trend and dashboard navigation */
+"All clients" = "所有用戶端";
+"More" = "更多";
+"Usage trend" = "用量趨勢";
+"Other" = "其他";
+"All time" = "全部時間";
+"No token counts in this range." = "此期間沒有記錄到 Token 數量。";
+"No cost data in this range." = "此期間沒有費用資料。";
+"%lld weeks" = "%lld 週";

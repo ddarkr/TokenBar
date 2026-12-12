@@ -4,8 +4,8 @@ id: kb-native-design
 kind: canonical
 scope: repository
 read_when: changing Settings, dashboard lenses, cards, typography, glass, motion, or window lifecycle
-last_verified: 2026-10-19
-sources: ["Sources/Syrtis/NativeDesign.swift", "Sources/Syrtis/SettingsWindowController.swift", "Sources/Syrtis/Views/SettingsWindowView.swift", "Sources/Syrtis/Views/Cards.swift", "Sources/Syrtis/Views/ViewSwitch.swift", "Sources/Syrtis/Views/DashboardTabs.swift", "Sources/Syrtis/GlassPanelPresenter.swift", "Sources/Syrtis/Views/SettingsPanel.swift", "Sources/Syrtis/IconGalleryWindowController.swift"]
+last_verified: 2026-12-13
+sources: ["Sources/Syrtis/NativeDesign.swift", "Sources/Syrtis/SettingsWindowController.swift", "Sources/Syrtis/Views/SettingsWindowView.swift", "Sources/Syrtis/Views/Cards.swift", "Sources/Syrtis/PopoverView.swift", "Sources/Syrtis/Views/UsageChartCard.swift", "Sources/Syrtis/Views/UsageTrend.swift", "Sources/Syrtis/Views/QuotaSummaryLine.swift", "Sources/TokenBarCore/OverviewCard.swift", "Sources/Syrtis/Views/ViewSwitch.swift", "Sources/Syrtis/Views/DashboardTabs.swift", "Sources/Syrtis/GlassPanelPresenter.swift", "Sources/Syrtis/Views/SettingsPanel.swift", "Sources/Syrtis/IconGalleryWindowController.swift"]
 ---
 
 # Apple Liquid Glass visual contract
@@ -45,7 +45,11 @@ Xcode 27 的 SwiftPM `swiftbuild` 路徑在本次 runtime 對照中把 executabl
 
 ## Dashboard shell
 
-Dashboard 保持 narrow popover，不做 desktop sidebar。WHO 與 WHAT 是兩個視覺上可區分的軸：client axis 是 capsule pills 橫排（[`DashboardTabs`](../../Sources/Syrtis/Views/DashboardTabs.swift)），只有 selected pill 提供真正 glass selection surface；lens axis 是單一 Liquid Glass navigation surface 加 quiet sliding thumb（[`ViewSwitch`](../../Sources/Syrtis/Views/ViewSwitch.swift)），不以 content card fill 假冒 glass track，也不疊第二層 glass thumb。Header／navigation 維持在 scrolling content 之上；26+ 的 content scroll edge 使用系統 `.soft` effect。八個 lens 在 400pt 下仍全部可達：native horizontal overflow 並把 selection scroll into view，不用 minimumScaleFactor 擠壓。Order、raw values、bindings、selection memory、routing、keyboard modifiers、resizable height 全部沿用既有；Agent limits 留在 Overview；user 的 card order／hiding 不變；native status error／loading／stale 保持可區分。
+Dashboard 維持 400 pt 寬的浮動面板。標頭的用戶端選單展開 [DashboardTabs](../../Sources/Syrtis/Views/DashboardTabs.swift)，可切換用戶端、水平捲動及拖曳排序。[ViewSwitch](../../Sources/Syrtis/Views/ViewSwitch.swift) 在同一層 Liquid Glass 上顯示前三個可見頁籤，其餘收在「更多」。選取其他頁籤時，按鈕會顯示目前頁名。標頭和導覽列固定在捲動區上方，macOS 26 以上使用系統捲動邊緣效果。保留頁籤隱藏、各用戶端的選取記憶、快捷鍵與面板高度調整。底列顯示即時速率、年份選擇與重新整理狀態，區分載入中、失敗和上次成功的資料。
+
+[Overview](../../Sources/TokenBarCore/OverviewCard.swift) 先顯示圖表，再顯示設定提示、今日用量與訂閱額度摘要。摘要的帳號、時段、重設與預計用完時間可透過工具提示及輔助使用功能查閱。完整的 Agent limits 卡片與各卡片的隱藏設定保留。
+
+[用量圖](../../Sources/Syrtis/Views/UsageChartCard.swift) 預設顯示[用量趨勢](../../Sources/Syrtis/Views/UsageTrend.swift)，已有圖表偏好者沿用原選擇。圖表選單與 ⌘G 依序切換趨勢、長條圖、熱圖和 3D。趨勢涵蓋所選用戶端的活動日期範圍，90 天內逐日顯示，更長的範圍以整週為單位彙整，最多 90 個點。每個點顯示區間總量，保留無用量的日期，最後一段截止於範圍終日。依目前指標排列用戶端，超過三個時只列前兩名，其餘合併為「其他」。切換代幣數與費用時，總計、曲線與圖例同步更新。長條圖仍顯示最近 30 天，熱圖與 3D 仍顯示全年。
 
 ## Lens inventory
 
