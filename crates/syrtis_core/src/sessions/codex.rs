@@ -18,7 +18,7 @@ use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[cfg(test)]
@@ -1447,11 +1447,11 @@ pub(crate) fn parse_codex_file_incremental(
     parse_codex_reader(reader, &session_id, fallback_timestamp, start_offset, state)
 }
 
-/// Produce compact rows in legacy order without collecting source history.
-/// The cache verifies the existing prefix before calling a resume and checks
-/// completion/fingerprint/newline metadata before publishing sink staging.
-pub(crate) fn visit_codex_file_incremental<S>(
+/// Read exactly the bytes fingerprinted for this capture. Later appends
+/// belong to the next synchronization, including on a full parse retry.
+pub(crate) fn visit_codex_capture<S>(
     path: &Path,
+    capture: &crate::message_cache::SourceFingerprint,
     start_offset: u64,
     state: CodexParseState,
     fork_turn_ids: &mut CodexForkTurnIds,
@@ -1465,24 +1465,24 @@ where
     }
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("opening Codex source: {error}"))?;
-    let source_size = file
-        .metadata()
-        .map_err(|error| format!("reading Codex source metadata: {error}"))?
-        .len();
-    if start_offset > source_size {
+    if start_offset > capture.size {
         return Err("Codex source was truncated before its resume offset".into());
     }
     file.seek(SeekFrom::Start(start_offset))
         .map_err(|error| format!("seeking Codex source: {error}"))?;
-    visit_codex_reader(
-        BufReader::new(file),
+    let result = visit_codex_reader(
+        BufReader::new(file.take(capture.size - start_offset)),
         &session_id_from_path(path),
-        file_modified_timestamp_ms(path),
+        (capture.modified_ns / 1_000_000) as i64,
         start_offset,
         state,
         fork_turn_ids,
         sink,
-    )
+    )?;
+    if result.consumed_offset != capture.size {
+        return Err("Codex source was truncated during ingestion".into());
+    }
+    Ok(result)
 }
 
 fn extract_model(payload: &CodexPayload) -> Option<String> {

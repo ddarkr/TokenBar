@@ -4775,3 +4775,79 @@ fn range_queries_preserve_legacy_and_rank_only_scope_facts() {
         }
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn codex_live_append_publishes_only_the_captured_prefix_then_catches_up() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("session.jsonl");
+    let durable = root.path().join("store");
+    let context = ResolvedLocalSourceContext::capture(
+        Some(root.path().to_path_buf()),
+        false,
+        Default::default(),
+    )
+    .unwrap();
+    let identity = CacheIdentity::for_client(ClientId::Codex);
+    let mut cache = SourceMessageCache::open_from_root(Some(&durable));
+    let publish = |cache: &mut SourceMessageCache, capture: SourceFingerprint| {
+        let staged = query(&durable);
+        let mut scope = staged.begin_scope(
+            &durable,
+            &context,
+            &["codex".into()],
+            None,
+            SelectionMode::Report,
+        )?;
+        let previous = cache.metadata(identity, &path)?;
+        stage_codex_capture(&staged, cache, &path, 0, false, previous.as_ref(), capture)?;
+        staged.publish(&mut scope)?;
+        let reader = query(&durable);
+        reader.pin(&scope)?;
+        reader.replay_snapshot(&scope)?;
+        reader.select_lane("codex", SelectionMode::Report, false)?;
+        let result = inputs(&reader, "codex", None, None);
+        reader.unpin()?;
+        Ok::<_, String>(result)
+    };
+    write_report_codex(&path, "live", 10);
+    let first = SourceFingerprint::from_path(&path).unwrap();
+    let prefix = std::fs::read_to_string(&path).unwrap();
+    let second = serde_json::json!({
+        "timestamp":"2026-01-02T00:00:00Z","type":"event_msg",
+        "payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":30,"output_tokens":4},
+            "last_token_usage":{"input_tokens":20,"output_tokens":2}
+        }}
+    });
+    let full = format!("{prefix}{second}\n");
+    std::fs::write(&path, &full).unwrap();
+    assert_eq!(publish(&mut cache, first.clone()).unwrap(), vec![10]);
+    let saved = cache.metadata(identity, &path).unwrap().unwrap();
+    assert_eq!(saved.fingerprint, first);
+    assert_eq!(saved.codex_incremental.unwrap().consumed_offset, first.size);
+
+    let next = SourceFingerprint::from_path(&path).unwrap();
+    std::fs::write(&path, format!("{full}{{}}\n")).unwrap();
+    assert_eq!(publish(&mut cache, next).unwrap(), vec![10, 20]);
+    let good = cache.metadata(identity, &path).unwrap().unwrap();
+
+    // Growth cannot hide a rewrite, a truncation, or an unfinished line.
+    let before = SourceFingerprint::from_path(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("{}{{}}\n{{}}\n", full.replace("live", "edit")),
+    )
+    .unwrap();
+    assert!(publish(&mut cache, before.clone()).is_err());
+    std::fs::write(&path, &prefix).unwrap();
+    assert!(publish(&mut cache, before).is_err());
+    std::fs::write(&path, full.trim_end()).unwrap();
+    let partial = SourceFingerprint::from_path(&path).unwrap();
+    std::fs::write(&path, &full).unwrap();
+    assert!(publish(&mut cache, partial).is_err());
+    assert_eq!(
+        cache.metadata(identity, &path).unwrap().unwrap().generation,
+        good.generation
+    );
+}

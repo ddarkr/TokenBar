@@ -20,6 +20,21 @@ fn token(total: i64, timestamp: Option<&str>) -> Value {
     value
 }
 
+fn visit_codex_file_incremental<S>(
+    path: &Path,
+    start_offset: u64,
+    state: CodexParseState,
+    fork_turn_ids: &mut CodexForkTurnIds,
+    sink: &mut S,
+) -> Result<CodexVisitResult, String>
+where
+    S: FnMut(&UnifiedMessage, bool) -> Result<(), String>,
+{
+    let capture = crate::message_cache::SourceFingerprint::from_path(path)
+        .ok_or_else(|| "missing Codex fixture".to_string())?;
+    visit_codex_capture(path, &capture, start_offset, state, fork_turn_ids, sink)
+}
+
 fn collect(
     path: &Path,
     offset: u64,
