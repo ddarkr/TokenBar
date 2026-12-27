@@ -4,7 +4,7 @@ id: kb-architecture
 kind: canonical
 scope: repository
 read_when: changing Rust parsing, the C ABI, Swift models, reports, cache, or filters
-last_verified: 2026-11-07
+last_verified: 2026-12-13
 sources: ["Cargo.toml", "crates/syrtis_core", "Package.swift", "Makefile", "Sources/CTB/include/ctb.h", "crates/tb_core_ffi", "crates/tb_core_ffi/src/agent_account_scope.rs", "crates/tb_core_ffi/src/agent_quota_duration.rs", "crates/tb_core_ffi/src/agent_quota_history.rs", "Sources/TokenBarCore", "Sources/Syrtis", "docs/knowledge/plans/provider-quota-pace.md", "vendor/README.md", "public Syrtis PR #114", "public TokenBar-Windows PR #12", "public TokenBar-Windows PR #20"]
 ---
 
@@ -235,7 +235,7 @@ Antigravity／Antigravity CLI／Grok empty observations still run the authoritat
 
 Pricing catalog 的 canonical key 用共用 `Arc<str>` backing，sorted／normalized／model-part indexes 不各自複製相同 key；retained-byte admission 只計一次 backing。Lookup precedence、provider／version／tier 與 custom override policy 不變。Remote pricing digests feed the existing descriptor framing and source bytes incrementally into SHA-256 instead of copying them into a second complete preimage buffer.
 
-Source-cache and report readers borrow SQLite BLOB payloads and digests only while the row is live, then return owned decoded messages; NULL／type／checksum failures remain explicit. Codex fallback restores the SIMD scratch bytes and decodes each fallback line once. Copilot OTEL retains only required record fields until late trace context and precedence are resolved, not whole JSON records; session identity, record-local attribution and successful-record ordinals remain unchanged.
+Source-cache and report readers borrow SQLite BLOB payloads and digests only while the row is live, then return owned decoded messages; NULL／type／checksum failures remain explicit. Codex validates UTF-8 in one reusable line buffer and rewinds the parsed SIMD tape for headless fallback. UserMessage classification checks the injected prefixes across text parts without concatenating the prompt. Copilot OTEL retains only required record fields until late trace context and precedence are resolved, not whole JSON records; session identity, record-local attribution and successful-record ordinals remain unchanged.
 
 Roo Code／Kilo Code／Cline, Antigravity, Codebuff, Trae, Hermes, Goose and Cursor Report ingestion also feed visitors into transactional staging rather than collecting source-sized message vectors. Roo metadata is scanned in bounded chunks; Roo and Codebuff retain SIMD number semantics while buffering one array item at a time. Cursor validates the whole document before emitting its selected final `usageEventsDisplay` array. Failed reads, malformed tails and sink failures discard staged prefixes; materialized compatibility APIs retain their established behavior, including Goose's legacy prefix return with an observed hard-read error.
 

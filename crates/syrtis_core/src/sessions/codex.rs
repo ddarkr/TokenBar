@@ -352,8 +352,7 @@ where
 {
     // Only individual source lines/compact rows reside in native memory. A
     // single oversized source record remains an explicit, lossless exception.
-    let mut buffer = Vec::with_capacity(4096);
-    let mut line = String::with_capacity(4096);
+    let mut line = Vec::with_capacity(4096);
     let mut consumed_offset = start_offset;
     let mut parse_succeeded = true;
     let materialized = fork_turn_ids.native.is_some();
@@ -365,9 +364,12 @@ where
 
     loop {
         line.clear();
-        let bytes_read = match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(bytes_read) => bytes_read,
+        let text = match reader.read_until(b'\n', &mut line).and_then(|_| {
+            std::str::from_utf8(&line)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        }) {
+            Ok("") => break,
+            Ok(text) => text,
             Err(error) => {
                 if !materialized {
                     return Err(format!("reading Codex source: {error}"));
@@ -376,17 +378,22 @@ where
                 break;
             }
         };
-        consumed_offset += bytes_read as u64;
+        consumed_offset += text.len() as u64;
 
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let start = text.len() - text.trim_start().len();
+        let end = text.trim_end().len();
+        if start >= end {
             continue;
         }
 
+        // SIMD unescapes strings in place. Rewind its parsed tape for the
+        // headless fallback instead of copying and parsing a second line.
+        let mut json = simd_json::Deserializer::from_slice(&mut line[start..end]).ok();
         let mut handled = false;
-        buffer.clear();
-        buffer.extend_from_slice(trimmed.as_bytes());
-        if let Ok(entry) = simd_json::from_slice::<CodexEntry>(&mut buffer) {
+        if let Some(entry) = json
+            .as_mut()
+            .and_then(|de| CodexEntry::deserialize(de).ok())
+        {
             if let Some(payload) = entry.payload {
                 let payload_model = extract_model(&payload);
                 let is_token_count = entry.entry_type == "event_msg"
@@ -576,13 +583,9 @@ where
                 // with a separate blast radius, tracked on its own.
                 if entry.entry_type == "event_msg"
                     && payload.payload_type.as_deref() == Some("item_completed")
+                    && payload.item.as_ref().is_some_and(codex_item_is_human_turn)
                 {
-                    if let Some(text) = payload.item.as_ref().and_then(codex_user_message_item_text)
-                    {
-                        if codex_message_is_human_turn(Some(&text)) {
-                            state.pending_turn_start = true;
-                        }
-                    }
+                    state.pending_turn_start = true;
                 }
 
                 // Process token_count events
@@ -766,11 +769,10 @@ where
             continue;
         }
 
-        // SIMD parsing mutates its input, including on typed decode failure.
-        // Restore the original line while retaining the scratch allocation.
-        buffer.clear();
-        buffer.extend_from_slice(trimmed.as_bytes());
-        let value = simd_json::from_slice::<Value>(&mut buffer).ok();
+        let value = json.and_then(|mut de| {
+            de.restart();
+            Value::deserialize(&mut de).ok()
+        });
         if state.forked_child_waiting_for_turn_context && value.is_some() {
             continue;
         }
@@ -1644,32 +1646,24 @@ const CODEX_SYSTEM_INJECTED_PREFIXES: [&str; 4] = [
     "<task-notification>",
 ];
 
-/// Text of an `item_completed` payload's `item`, when that item is the human
-/// input Codex 0.145+ emits in place of a `user_message` event. `None` for
-/// every other item type, which is what keeps assistant messages, tool calls
-/// and reasoning items from being mistaken for a turn.
-///
-/// A `UserMessage` with no readable text yields `Some("")`, not `None`: an
-/// image-only prompt is still one human turn, and
-/// [`codex_message_is_human_turn`] maps `None` to "not a turn". Anything
-/// unexpected in `content` — absent, not an array, elements that are not
-/// objects or carry no `text` — contributes nothing and is never an error, so
-/// a shape we have not seen can only lose text, never reject the line.
-fn codex_user_message_item_text(item: &Value) -> Option<String> {
+/// A tag can span several text parts. Inspect only the leading characters
+/// without joining the entire prompt. Image-only prompts still count.
+fn codex_item_is_human_turn(item: &Value) -> bool {
     if item.get("type").and_then(Value::as_str) != Some("UserMessage") {
-        return None;
+        return false;
     }
     let text = item
         .get("content")
         .and_then(Value::as_array)
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<String>()
-        })
-        .unwrap_or_default();
-    Some(text)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .flat_map(str::chars)
+        .skip_while(|c| c.is_whitespace());
+    !CODEX_SYSTEM_INJECTED_PREFIXES.iter().any(|prefix| {
+        let mut chars = text.clone();
+        prefix.chars().all(|c| chars.next() == Some(c))
+    })
 }
 
 /// Returns true when a Codex human-input body represents real human input
@@ -1769,14 +1763,14 @@ mod tests {
             self.inner.consume(amt);
         }
 
-        fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+        fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> std::io::Result<usize> {
             if self.fail_next_read {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
                     "synthetic line decode failure",
                 ));
             }
-            let bytes_read = self.inner.read_line(buf)?;
+            let bytes_read = self.inner.read_until(byte, buf)?;
             if bytes_read > 0 {
                 self.fail_next_read = true;
             }
@@ -2075,6 +2069,36 @@ mod tests {
         assert!(!parsed.unresolved_model_events);
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.messages[0].model_id, "gpt-5.5");
+    }
+
+    #[test]
+    fn fallback_reuses_escaped_tape_after_typed_success_and_preserves_byte_offset() {
+        let line = r#"{"type":"response_item","payload":{"type":"tool"},"response":{"model":"gpt-\u0035","usage":{"input_tokens":42}}}"#;
+        let content = format!("\u{2003}\r\n\u{3000}{line}\u{2003}\r\n{line}");
+        let parsed = parse_codex_reader(
+            Cursor::new(content.as_bytes()),
+            "session",
+            123,
+            0,
+            CodexParseState::default(),
+        );
+        assert!(parsed.parse_succeeded);
+        assert_eq!(parsed.consumed_offset, content.len() as u64);
+        assert_eq!(parsed.messages.len(), 2);
+        for message in parsed.messages {
+            assert_eq!(message.model_id, "gpt-5");
+            assert_eq!(message.tokens.input, 42);
+        }
+    }
+
+    #[test]
+    fn user_item_checks_tags_across_text_parts_without_skipping_internal_spaces() {
+        for (tail, human) in [("context>", false), (" context>", true), ("context", true)] {
+            let item = serde_json::json!({"type":"UserMessage","content":[
+                {"text":"\u{3000}"}, {"text":" <environment_"}, {}, {"text":tail}
+            ]});
+            assert_eq!(codex_item_is_human_turn(&item), human);
+        }
     }
 
     #[test]
