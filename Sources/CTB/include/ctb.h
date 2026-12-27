@@ -176,7 +176,7 @@ char *tb_set_claude_config_dirs(const char *json);
 // ^[0-9a-f]{64}$, or it repeats a key. Malformed JSON is the error
 // `invalid_accounts_json` and leaves the registry unchanged. No secret.
 char *tb_set_antigravity_accounts(const char *json);
-// Copy agy's current Google login into a Syrtis-owned login-keychain item
+// Copy agy's current Google login into a TokenBar-owned login-keychain item
 // (service com.nyanako.tokenbar.antigravity-account, account = key). agy's
 // own item is read once and never written. Blocking (keychain + network):
 // call off the main thread. Success data is `{"key":"<64 hex>","label":"..."}`
@@ -205,7 +205,7 @@ char *tb_antigravity_login_marker(void);
 // while automatic capture is on. `removed_keys_json` is `["<64 hex>", ...]`,
 // the keys the user removed; a listed account is skipped before any request.
 // Success data is `{"status":"captured"|"unchanged","key":"...","label":"..."}`
-// or `{"status":"skipped_removed"}`; `unchanged` = Syrtis's item already holds
+// or `{"status":"skipped_removed"}`; `unchanged` = TokenBar's item already holds
 // this refresh token (nothing scanned, requested or written). `captured`
 // requires Google's response id_token to carry the stored sub. `err` is one
 // fixed code: the tb_antigravity_capture codes, plus not_signed_in, paused

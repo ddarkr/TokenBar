@@ -1,10 +1,10 @@
 #!/bin/bash
-# Assert that a Syrtis.app is what a release must ship: Developer ID signed by
+# Assert that TokenBar.app is what a release must ship: Developer ID signed by
 # the expected team, hardened runtime, no entitlements, notarized with the
 # ticket stapled, and accepted by Gatekeeper. Run it on the app as extracted
 # from the final archive, not on the folder that was signed.
 #
-#   scripts/verify_signed_app.sh <Syrtis.app> <team-id>
+#   scripts/verify_signed_app.sh <TokenBar.app> <team-id>
 set -euo pipefail
 
 APP="$1"
@@ -19,14 +19,8 @@ grep -q '^Authority=Developer ID Application: ' <<<"$INFO" || fail "not signed w
 grep -qx "TeamIdentifier=$TEAM" <<<"$INFO" || fail "team identifier is not $TEAM"
 grep -q 'flags=.*(runtime)' <<<"$INFO" || fail "hardened runtime flag missing"
 
-SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
-for code in "$APP" "$SPARKLE" "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app"; do
-  # A path that is gone would read as "no entitlements"; a changed Sparkle
-  # layout has to fail here, not be skipped.
-  [ -e "$code" ] || fail "$code is missing; update this list to Sparkle's current layout"
-  ENT=$(codesign -d --entitlements - --xml "$code" 2>/dev/null || true)
-  [ -z "$ENT" ] || fail "$code carries entitlements; adding any needs the maintainer's sign-off"
-done
+ENT=$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)
+[ -z "$ENT" ] || fail "$APP carries entitlements; adding any needs the maintainer's sign-off"
 
 xcrun stapler validate "$APP" >/dev/null || fail "no stapled notarization ticket"
 # Captured first: `spctl | grep -q` under pipefail can fail a passing check

@@ -4,7 +4,7 @@ id: kb-current-state
 kind: canonical
 scope: repository
 read_when: starting work, triaging an issue, or deciding whether an upstream item is urgent
-last_verified: 2026-10-08
+last_verified: 2026-12-27
 sources: ["public GitHub main history", "public issue #45", "public issue #118", "public TokenBar-Windows PR #7", "public tokscale-core commit bb9a2a9", "public tokscale-core PR #2 and commit fd2f916", "public tokscale-core PR #3 and commit 84e0d66", "public Syrtis PR #114", "public TokenBar-Windows PR #12", "public TokenBar-Windows PR #20", "vendor/README.md", "docs/knowledge/history/README.md", "docs/knowledge/plans/tokscale-alignment.md", "docs/knowledge/plans/shared-rust-engine-extraction.md", "docs/knowledge/plans/codex-historical-pace-v2.md", "docs/knowledge/plans/provider-quota-pace.md"]
 ---
 
@@ -12,7 +12,7 @@ sources: ["public GitHub main history", "public issue #45", "public issue #118",
 
 ## 文件目的
 
-Syrtis native 已完成從 Tauri 到 SwiftUI 的出貨重寫，現在是維護期。這份文件保留接手需要的狀態、優先級與公開追蹤入口；完整歷史放在 [`history/`](history/README.md)，目前 Syrtis-owned engine 的邊界放在 [`vendor-tokscale.md`](vendor-tokscale.md)，來源沿革放在 [`vendor/README.md`](../../vendor/README.md)。
+TokenBar native 已完成從 Tauri 到 SwiftUI 的出貨重寫，現在是維護期。這份文件保留接手需要的狀態、優先級與公開追蹤入口；完整歷史放在 [`history/`](history/README.md)，目前 TokenBar-owned engine 的邊界放在 [`vendor-tokscale.md`](vendor-tokscale.md)，來源沿革放在 [`vendor/README.md`](../../vendor/README.md)。
 
 ## 目錄
 
@@ -34,7 +34,7 @@ Syrtis native 已完成從 Tauri 到 SwiftUI 的出貨重寫，現在是維護�
 
 ## Local fork candidate
 
-The local implementation owns the engine as ordinary `crates/syrtis_core` source, with no submodule, separate engine publication, or reviewed-pin prerequisite. Collected usage moves into the app-owned durable store, separate from disposable legacy caches; source deletion and query-scope eviction do not authorize fact deletion. Migration and verification contracts are described in [`architecture.md`](architecture.md#compact-usage-store) and [`verification.md`](verification.md). This local source cutover is not a published release or Windows adoption; the shipped baseline below remains historical.
+The local implementation owns the engine as ordinary `crates/tokenbar_core` source, with no submodule, separate engine publication, or reviewed-pin prerequisite. Collected usage moves into the app-owned durable store, separate from disposable legacy caches; source deletion and query-scope eviction do not authorize fact deletion. Migration and verification contracts are described in [`architecture.md`](architecture.md#compact-usage-store) and [`verification.md`](verification.md). This local source cutover is not a published release or Windows adoption; the shipped baseline below remains historical.
 
 ## Shipped baseline
 
@@ -57,7 +57,7 @@ The preceding advance brought the **1-hour cache-write pricing fix** (engine PR 
 
 The preceding advance brought the format-crossing migration (engine PR #24), which closed tokscale-core issue #22: `CACHE_FORMAT_VERSION` moves 3 to 4, and for the first time a format bump migrates rather than discards. `mod format3` holds the old bincode layout, so a namespace that retains history — Claude, where the cache is the only copy of turns an in-place compact already removed — has its shards decoded and carried across, while every other namespace still goes cold exactly as before and re-scans once. **No reported number changes.** The bump exists because the same PR adds `TokenBreakdown::cache_write_1h`, which alters the positional bincode layout; the field carries the layout only and is neither populated nor priced yet, so #287's TTL pricing can land next without a second, lossy bump. Measured over the same frozen 1,144-transcript corpus, with a simulated compact removing 300 assistant turns that carried usage (404 to 104): format 4 reading the format 3 cache returned input 868,733,624 / output 44,261,347 / cache_read 16,769,237,791 / cache_write 289,163,123, identical in all four lanes to the format 3 baseline, while a cold-cache control on the same compacted corpus came back lower by input 376 / output 121,248 / cache_read 49,249,515 / cache_write 573,038 — the control is what makes the result falsifiable. That advance was not pin-only: `crates/tb_core_ffi` needed one line, because `local_cost_estimate` builds a `TokenBreakdown` literal exhaustively and must now name the new field. It was not a `ctb.h` signature change, so the Windows port is not a notified consumer under that rule, but the same one-line fill will be required there when its pin advances — and that fill is now `cache_write_1h: entry.cache_write`, not `0` (Syrtis PR #309). The estimate is the denominator of the implausible-cost ratio, so only an upper bound on it is safe: filling `0` prices the write at the 5m rate, which a resale entry lacking `cache_creation_input_token_cost` drops entirely while the engine still bills it, inventing warnings on locally priced rows. See [`vendor-tokscale.md`](vendor-tokscale.md) for the measured case. The advance before that brought the Claude shard migration (engine PR #21): a `parser_version` 2-to-3 bump no longer discards retained-only turns, so **#288's tool_result correction reaches existing cache entries** rather than only transcripts that change next; measured over the same corpus, 253 shards took the migration path and all four lanes matched the baseline byte-for-byte against a lower cold-cache control. The one before that was adopted for the Claude `tool_result` correction (engine PR #19, Syrtis issue #288, porting upstream `275bc798`): the parser no longer char-estimates a `tool_result` whose text the next assistant turn already reports, so **reported Claude input tokens fall, by an amount that varies with the corpus**. Two independent measurements: 118,834,152 to 9,633,890 over the contributor's 6,219 transcripts (-91.9%), and 922,963,773 to 868,733,624 over the maintainer's 1,144 (-5.9%). The absolute reduction is the same order of magnitude; the ratio differs with how tool-heavy the usage is. Output, cache read and cache write were byte-identical in both. Release and support work must treat an input-lane drop as expected without promising a particular size. (When that correction shipped, existing cache entries kept their old totals until each transcript next changed; the PR #21 migration above lifted that limit.) The oldest of these (`47c7241`) cleared a pin stranded on the prototype branch `feat/excluded-scan-paths` and brought the Codex reasoning double-pricing fix, so historical Codex numbers drop in proportion to reasoning effort and Codex shards re-parse once. All of these are pin-only except the format-migration advance, which needed the one line described above; none is a `ctb.h` signature change. It does not claim that LocalOnly, CostCoverage, embedded-cost, or partial-estimation semantics have reached Swift through the C ABI. Windows current pin and consumer state are owned by the Windows repository and are not restated here. The engine owns the 111-row `79/0/0/18/13/1` ledger and former schema-32 monolith provenance |
 | Correctness | Cost provenance, Jcode correction turns, Pi metadata, Claude workflow transcripts, Copilot hierarchy, hidden-client filtering, and bounded folds have landed in staged releases or main history |
-| Release | Stable Sparkle feed, Homebrew cask, legacy update metadata, and landing Pages workflows are maintained as separate delivery surfaces |
+| Release | Manual installation and updates from GitHub Releases only. The signed and notarized app ships in a DMG and tar archive with GitHub-generated notes. |
 | Current repository baseline | Before each task, fetch and resolve the current `origin/main`; this document is not a commit pin |
 
 Setup-token quota fallback is shipped: when profile usage is unavailable, provider rate-limit responses can still present quota to the user.
@@ -71,7 +71,7 @@ Setup-token quota fallback is shipped: when profile usage is unavailable, provid
 | 1 | User-reported wrong or missing usage, cost, quota, or hidden-client data | [`architecture.md`](architecture.md), [`verification.md`](verification.md) |
 | 2 | Regression at Rust -> C ABI -> Swift or cache invalidation seam | [`architecture.md`](architecture.md), [`vendor-tokscale.md`](vendor-tokscale.md) |
 | 3 | Upstream correctness item with a narrow shared-engine adaptation | [`vendor-tokscale.md`](vendor-tokscale.md), [`decisions/0003-selective-upstream-alignment.md`](decisions/0003-selective-upstream-alignment.md) |
-| 4 | Release, appcast, cask, or migration failure | [`release.md`](release.md), [`history/release-and-ui-incidents.md`](history/release-and-ui-incidents.md) |
+| 4 | Release, signing, notarization, or migration failure | [`release.md`](release.md), [`history/release-and-ui-incidents.md`](history/release-and-ui-incidents.md) |
 | 5 | Cosmetic or broad product expansion | Requires an explicit product decision; do not infer from issue #45 inventory |
 
 ## Tracked work

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tb_core_ffi", "crates/syrtis_core"]
+members = ["crates/tb_core_ffi", "crates/tokenbar_core"]
 
 [profile.release]
 lto = true
@@ -20,7 +20,7 @@ strip = "debuginfo"
 # breaks the build on Xcode 27: dyld refuses to load a stripped proc-macro
 # dylib ("mis-aligned LINKEDIT string pool"), so every crate using
 # serde_derive, tokio-macros and the like fails with E0463. Measured on macOS
-# 27.0 with Xcode's ld-27037.1 and Homebrew rustc 1.97.1: the same
+# 27.0 with Xcode's ld-27037.1 and rustc 1.97.1: the same
 # serde_derive build loads with strip off and fails with it on, identically
 # across rebuilds. The shipped staticlib is unaffected: built with this
 # section, and built with strip off for the whole profile, it carried no

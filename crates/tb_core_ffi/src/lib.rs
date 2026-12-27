@@ -1,4 +1,4 @@
-//! C-ABI bridge over syrtis-core for the Swift app.
+//! C-ABI bridge over tokenbar-core for the Swift app.
 //!
 //! Contract: every entry point returns a heap-allocated, NUL-terminated JSON
 //! string; the caller must release it with `tb_free`. Entry points are
@@ -106,8 +106,8 @@ impl LocalSourceContext {
         &self,
         year: Option<String>,
         clients: Option<Vec<String>>,
-    ) -> syrtis_core::ReportOptions {
-        syrtis_core::ReportOptions {
+    ) -> tokenbar_core::ReportOptions {
+        tokenbar_core::ReportOptions {
             home_dir: self
                 .home_dir
                 .as_ref()
@@ -115,7 +115,7 @@ impl LocalSourceContext {
             use_env_roots: true,
             year,
             clients,
-            scanner_settings: syrtis_core::scanner::ScannerSettings {
+            scanner_settings: tokenbar_core::scanner::ScannerSettings {
                 extra_scan_paths: extra_scan_paths::snapshot(),
                 ..Default::default()
             },
@@ -127,8 +127,8 @@ impl LocalSourceContext {
         &self,
         year: Option<String>,
         clients: Option<Vec<String>>,
-    ) -> syrtis_core::LocalParseOptions {
-        syrtis_core::LocalParseOptions {
+    ) -> tokenbar_core::LocalParseOptions {
+        tokenbar_core::LocalParseOptions {
             home_dir: self
                 .home_dir
                 .as_ref()
@@ -136,7 +136,7 @@ impl LocalSourceContext {
             use_env_roots: true,
             year,
             clients,
-            scanner_settings: syrtis_core::scanner::ScannerSettings {
+            scanner_settings: tokenbar_core::scanner::ScannerSettings {
                 extra_scan_paths: extra_scan_paths::snapshot(),
                 ..Default::default()
             },
@@ -270,7 +270,7 @@ fn serialize_agent_usage_payload(
     serialize_agent_usage_with_bindings(generation, bindings, || encode_local_response(payload))
 }
 
-/// Cap rayon's global thread pool to 2 workers. syrtis-core uses rayon for
+/// Cap rayon's global thread pool to 2 workers. tokenbar-core uses rayon for
 /// parallel log parsing (55+ par_iter sites); the default pool size is num_cpus
 /// which is fine for a one-shot CLI but ruinous for a resident menu-bar daemon:
 /// each idle worker busy-waits before parking, and every 10s poll wakes the
@@ -730,7 +730,8 @@ fn graph_cached_in_lane(
         (*at, *token)
     };
     let context = LocalSourceContext::current();
-    let fresh = syrtis_core::local_source_change_token(&context.parse_options(None, None)).ok()?;
+    let fresh =
+        tokenbar_core::local_source_change_token(&context.parse_options(None, None)).ok()?;
     if fresh == token {
         let mut cache = GRAPH_CACHE.lock().unwrap_or_else(|p| p.into_inner());
         if ROOT_GENERATION.load(Ordering::SeqCst) != generation {
@@ -755,7 +756,7 @@ fn graph_compute(year: &str) -> Result<EncodedLocalPayload, String> {
     // both paths so the probe and report scan observe identical source roots.
     let generation = ROOT_GENERATION.load(Ordering::SeqCst);
     let context = LocalSourceContext::current();
-    let token = syrtis_core::local_source_change_token(&context.parse_options(None, None))?;
+    let token = tokenbar_core::local_source_change_token(&context.parse_options(None, None))?;
     #[cfg(test)]
     tests::GRAPH_COMPUTES.fetch_add(1, Ordering::SeqCst);
     let data = encode_local_payload(&usage_graph::run(&context, year)?)?;
@@ -1017,14 +1018,14 @@ fn tail_tick_if_stale() {
 }
 
 /// Smoke probe: parse all local clients and report the message count.
-/// Proves the staticlib links and syrtis-core can read this machine.
+/// Proves the staticlib links and tokenbar-core can read this machine.
 /// (Legacy Phase 0 shape: `{"ok":true,"messages":N}`, no `data` wrapper.)
 #[no_mangle]
 pub extern "C" fn tb_probe() -> *mut c_char {
     guarded("tb_probe", || {
         let _local = local_usage_guard();
         let context = LocalSourceContext::current();
-        let json = match syrtis_core::parse_local_clients(context.parse_options(None, None)) {
+        let json = match tokenbar_core::parse_local_clients(context.parse_options(None, None)) {
             Ok(pm) => format!(r#"{{"ok":true,"messages":{}}}"#, pm.messages.len()),
             Err(e) => serde_json::json!({"ok": false, "err": e}).to_string(),
         };
@@ -1200,7 +1201,7 @@ pub extern "C" fn tb_quota_provider_ids() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn tb_client_ids() -> *mut c_char {
     guarded("tb_client_ids", || {
-        let ids: Vec<&str> = syrtis_core::ClientId::ALL
+        let ids: Vec<&str> = tokenbar_core::ClientId::ALL
             .iter()
             .map(|client| client.as_str())
             .collect();
@@ -1335,7 +1336,7 @@ pub unsafe extern "C" fn tb_set_antigravity_accounts(json: *const c_char) -> *mu
     })
 }
 
-/// Copy agy's current Google login into a Syrtis-owned login-keychain item
+/// Copy agy's current Google login into a TokenBar-owned login-keychain item
 /// (service `com.nyanako.tokenbar.antigravity-account`, account = key). Reads
 /// agy's item once through `/usr/bin/security` and never writes it; proves the
 /// token with one refresh at Google using the client named by its `aud`.
@@ -1383,7 +1384,7 @@ pub extern "C" fn tb_antigravity_login_marker() -> *mut c_char {
 /// a JSON array of the keys the user removed (`["<64 hex>", ...]`); an account
 /// whose key is listed is skipped before any request. Success data is
 /// `{"status":"captured"|"unchanged","key":"<64 hex>","label":"..."}` or
-/// `{"status":"skipped_removed"}`. `unchanged` means Syrtis's own item already
+/// `{"status":"skipped_removed"}`. `unchanged` means TokenBar's own item already
 /// holds this refresh token: nothing was scanned, requested or written.
 /// `captured` requires Google's refresh response to carry an `id_token` with
 /// the stored `sub`. The error is one fixed code: the `tb_antigravity_capture`
@@ -4123,7 +4124,7 @@ pub unsafe extern "C" fn tb_disk_usage(request_json: *const c_char) -> *mut c_ch
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Request {
-                action: syrtis_core::disk_usage::DiskUsageAction,
+                action: tokenbar_core::disk_usage::DiskUsageAction,
             }
             let text = unsafe { required_str_from(request_json, "request_json") }?;
             if text.len() > 1024 {
@@ -4133,23 +4134,23 @@ pub unsafe extern "C" fn tb_disk_usage(request_json: *const c_char) -> *mut c_ch
                 serde_json::from_str(text).map_err(|_| "Invalid disk usage request".to_string())?;
             let _lane = local_usage_guard();
             let local = LocalSourceContext::current();
-            let context = syrtis_core::ResolvedLocalSourceContext::capture(
+            let context = tokenbar_core::ResolvedLocalSourceContext::capture(
                 local.home_dir,
                 true,
                 Default::default(),
             )
             .map_err(|e| e.to_string())?;
-            let reset = request.action == syrtis_core::disk_usage::DiskUsageAction::ResetUsage;
-            let clear = request.action == syrtis_core::disk_usage::DiskUsageAction::ClearCache;
+            let reset = request.action == tokenbar_core::disk_usage::DiskUsageAction::ResetUsage;
+            let clear = request.action == tokenbar_core::disk_usage::DiskUsageAction::ClearCache;
             // Invalidate before mutation too: partial failures cannot expose
             // pre-reset snapshots through any process cache or lease.
             if reset {
                 invalidate_scan_caches();
                 TAILER.invalidate();
             }
-            let report = syrtis_core::disk_usage::disk_usage(&context, request.action);
+            let report = tokenbar_core::disk_usage::disk_usage(&context, request.action);
             if clear {
-                RUNTIME.block_on(syrtis_core::pricing::invalidate_cached_service());
+                RUNTIME.block_on(tokenbar_core::pricing::invalidate_cached_service());
             }
             if reset {
                 invalidate_scan_caches();

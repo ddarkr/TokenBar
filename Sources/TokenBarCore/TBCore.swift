@@ -472,7 +472,7 @@ public enum TBCore {
         try unwrap(json.withCString { tb_set_antigravity_accounts($0) })
     }
 
-    /// Copy agy's current Google login into a Syrtis-owned login-keychain
+    /// Copy agy's current Google login into a TokenBar-owned login-keychain
     /// item. Blocking (spawns `security`, reaches Google): never call on the
     /// main thread. A failure throws `bridge(<fixed code>)`; the code names no
     /// account. Does not register the account — the caller adds it to its
@@ -587,7 +587,7 @@ public enum TBCore {
     }
 
     /// Hermetic checks for the FFI envelope/error contract, surfaced to the
-    /// `--selftest` runner (which lives in the Syrtis module and can't reach
+    /// `--selftest` runner (which lives in the TokenBar module and can't reach
     /// these internal symbols). Exercises the error paths `--smoke` never hits on
     /// live data: an `{"ok":false}` must throw `bridge`, a malformed body must
     /// throw rather than crash. Returns `(label, passed)` pairs.

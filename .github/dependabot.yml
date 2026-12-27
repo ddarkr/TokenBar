@@ -1,9 +1,6 @@
 # Dependabot: one grouped PR per ecosystem per week, minor and patch only.
 # Major versions are ignored here and upgraded deliberately, one at a time;
 # they change behaviour (for example actions/checkout 6 → 7).
-#
-# The engine is owned source under crates/syrtis_core and covered by the
-# cargo group above like every other workspace crate.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -16,7 +13,7 @@ updates:
         update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
-        update-types: [version-update:semver-major]
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: /
@@ -28,28 +25,4 @@ updates:
         update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
-        update-types: [version-update:semver-major]
-
-  - package-ecosystem: swift
-    directory: /
-    schedule:
-      interval: weekly
-    groups:
-      swift:
-        patterns: ["*"]
-        update-types: [minor, patch]
-    ignore:
-      - dependency-name: "*"
-        update-types: [version-update:semver-major]
-
-  - package-ecosystem: npm
-    directory: /landing
-    schedule:
-      interval: weekly
-    groups:
-      landing:
-        patterns: ["*"]
-        update-types: [minor, patch]
-    ignore:
-      - dependency-name: "*"
-        update-types: [version-update:semver-major]
+        update-types: ["version-update:semver-major"]

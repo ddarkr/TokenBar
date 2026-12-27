@@ -56,12 +56,12 @@ mod tests {
 
     #[test]
     fn recent_trace_rate_matches_independent_folds_and_lease_admission() {
-        if std::env::var_os("SYRTIS_TRACE_RATE_CHILD").is_none() {
+        if std::env::var_os("TOKENBAR_TRACE_RATE_CHILD").is_none() {
             let root = tempfile::TempDir::new().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "local_usage::tests::recent_trace_rate_matches_independent_folds_and_lease_admission", "--nocapture"])
                 .env_clear()
-                .env("SYRTIS_TRACE_RATE_CHILD", "1")
+                .env("TOKENBAR_TRACE_RATE_CHILD", "1")
                 .env("HOME", root.path())
                 .env("TOKSCALE_CONFIG_DIR", root.path().join("config"))
                 .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
@@ -199,11 +199,11 @@ mod tests {
 
     #[test]
     fn scheduler_pinned_queries_preserve_scopes_clocks_and_independent_owners() {
-        if std::env::var_os("SYRTIS_LOCAL_SCHEDULER_CHILD").is_none() {
+        if std::env::var_os("TOKENBAR_LOCAL_SCHEDULER_CHILD").is_none() {
             let root = tempfile::TempDir::new().unwrap();
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", "local_usage::tests::scheduler_pinned_queries_preserve_scopes_clocks_and_independent_owners", "--nocapture"])
-                .env_clear().env("SYRTIS_LOCAL_SCHEDULER_CHILD","1")
+                .env_clear().env("TOKENBAR_LOCAL_SCHEDULER_CHILD","1")
                 .env("HOME",root.path()).env("TOKSCALE_CONFIG_DIR",root.path().join("config"))
                 .env("XDG_CONFIG_HOME",root.path().join("xdg-config"))
                 .env("XDG_DATA_HOME",root.path().join("xdg-data"))
@@ -712,11 +712,11 @@ mod tests {
     }
     #[test]
     fn hinted_sync_matches_authoritative_outputs_and_never_hides_errors() {
-        if std::env::var_os("SYRTIS_LOCAL_HINTS_CHILD").is_none() {
+        if std::env::var_os("TOKENBAR_LOCAL_HINTS_CHILD").is_none() {
             let root = tempfile::TempDir::new().unwrap();
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", "local_usage::tests::hinted_sync_matches_authoritative_outputs_and_never_hides_errors", "--nocapture"])
-                .env_clear().env("SYRTIS_LOCAL_HINTS_CHILD","1")
+                .env_clear().env("TOKENBAR_LOCAL_HINTS_CHILD","1")
                 .env("HOME",root.path()).env("TOKSCALE_CONFIG_DIR",root.path().join("config"))
                 .env("XDG_CONFIG_HOME",root.path().join("xdg-config"))
                 .env("XDG_DATA_HOME",root.path().join("xdg-data"))
@@ -881,16 +881,16 @@ mod tests {
 
     #[test]
     fn ordinary_report_checkpoints_survive_restart_and_changed_capture() {
-        let Some(phase) = std::env::var_os("SYRTIS_CHECKPOINT_RESTART_PHASE") else {
+        let Some(phase) = std::env::var_os("TOKENBAR_CHECKPOINT_RESTART_PHASE") else {
             let root = tempfile::TempDir::new().unwrap();
             for phase in ["seed", "append", "reopen"] {
                 let mut command = std::process::Command::new(std::env::current_exe().unwrap());
                 command.args(["--exact", "local_usage::tests::ordinary_report_checkpoints_survive_restart_and_changed_capture", "--nocapture"])
                     .env_clear()
-                    .env("SYRTIS_CHECKPOINT_RESTART_PHASE", phase)
+                    .env("TOKENBAR_CHECKPOINT_RESTART_PHASE", phase)
                     .env("HOME", root.path())
-                    .env("SYRTIS_CONFIG_DIR", root.path().join("config"))
-                    .env("SYRTIS_USAGE_DIR", root.path().join("usage"))
+                    .env("TOKENBAR_CONFIG_DIR", root.path().join("config"))
+                    .env("TOKENBAR_USAGE_DIR", root.path().join("usage"))
                     .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
                     .env("XDG_DATA_HOME", root.path().join("xdg-data"))
                     .env("TOKSCALE_PRICING_CACHE_ONLY", "1")

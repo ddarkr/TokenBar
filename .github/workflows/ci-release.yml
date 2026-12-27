@@ -12,7 +12,6 @@ name: CI (release configuration)
 on:
   push:
     branches: [main]
-    paths-ignore: ['landing/**']
   # Lets a branch that edits this file run it before merge (Actions tab or
   # `gh workflow run ci-release.yml --ref <branch>`) without adding a check to
   # every PR. GitHub only offers dispatch for a workflow that already exists on
@@ -25,8 +24,6 @@ jobs:
     # Same image as ci.yml's build job; see the comment there for why xcode-27.
     runs-on: xcode-27
     steps:
-      # No step after checkout needs the token: there are no submodules left
-      # (the engine is owned source) and SwiftPM clones Sparkle anonymously.
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -80,7 +77,7 @@ jobs:
       # being non-nil is caught either way, but one keyed on the production
       # string takes the safe branch under any other identity — so the run that
       # blocks a release has to carry the real one. This runner is ephemeral and
-      # has no Syrtis installed, which is what makes that safe here and not on
+      # has no TokenBar installed, which is what makes that safe here and not on
       # a developer's Mac.
       #
       # Empty rather than the literal: a second copy of the identifier is a

@@ -1,9 +1,9 @@
 //! Contribution-graph payload for the popover.
 //!
 //! Session parsing, dedup, and pricing are delegated to the owned
-//! `syrtis-core` crate (see `crates/syrtis_core`), which covers every
+//! `tokenbar-core` crate (see `crates/tokenbar_core`), which covers every
 //! supported agent and ships mature LiteLLM/OpenRouter pricing. This module
-//! is now a thin adapter: it drives `syrtis-core`'s local graph report and
+//! is now a thin adapter: it drives `tokenbar-core`'s local graph report and
 //! maps the resulting `GraphResult` back onto the camelCase JSON shape the
 //! frontend already consumes (`src/lib/types.ts` `UsagePayload`).
 
@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const VERSION: &str = concat!("syrtis-core/", env!("CARGO_PKG_VERSION"));
+const VERSION: &str = concat!("tokenbar-core/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,7 +92,7 @@ struct ExportMeta {
     version: String,
     date_range: DateRange,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pricing_contract: Option<syrtis_core::GraphMetaContract>,
+    pricing_contract: Option<tokenbar_core::GraphMetaContract>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,22 +121,22 @@ pub(crate) fn run(context: &crate::LocalSourceContext, year: &str) -> Result<Val
         .map_err(|e| format!("build runtime: {}", e))?;
     // Lean app graph: identical mapped wire payload (mapping already drops
     // `time_metrics`/`active_time_ms`), no sessionize fold.
-    let graph = runtime.block_on(syrtis_core::lean_local_graph_report(options))?;
+    let graph = runtime.block_on(tokenbar_core::lean_local_graph_report(options))?;
 
     let payload = map_graph(graph);
     serde_json::to_value(payload).map_err(|e| format!("serialize usage graph: {}", e))
 }
 /// Fold a captured source/price generation; never probe or ingest sources.
 pub(crate) fn run_from_snapshot(
-    snapshot: &syrtis_core::LocalUsageSnapshot,
-    options: syrtis_core::ReportOptions,
-    pricing: Option<&syrtis_core::pricing::PricingService>,
+    snapshot: &tokenbar_core::LocalUsageSnapshot,
+    options: tokenbar_core::ReportOptions,
+    pricing: Option<&tokenbar_core::pricing::PricingService>,
 ) -> Result<String, String> {
-    let result = syrtis_core::lean_local_graph_from_snapshot(
+    let result = tokenbar_core::lean_local_graph_from_snapshot(
         snapshot,
         options,
         pricing,
-        syrtis_core::GraphPricingMode::BestEffort,
+        tokenbar_core::GraphPricingMode::BestEffort,
     )?;
     let (graph, contract) = result.into_parts();
     let mut payload = map_graph(graph);
@@ -156,12 +156,12 @@ fn normalize_year(year: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Map `syrtis-core`'s `GraphResult` onto the frontend-facing payload.
+/// Map `tokenbar-core`'s `GraphResult` onto the frontend-facing payload.
 /// Field renames: tokscale uses flat `date_range_start/end` and
 /// `range_start/end`, the frontend expects nested `{ start, end }`. Extra
 /// tokscale fields (`active_time_ms`, `time_metrics`, `processing_time_ms`)
 /// are intentionally dropped. The reported `version` is branded as tokenbar.
-fn map_graph(graph: syrtis_core::GraphResult) -> TokenContributionData {
+fn map_graph(graph: tokenbar_core::GraphResult) -> TokenContributionData {
     TokenContributionData {
         meta: ExportMeta {
             generated_at: graph.meta.generated_at,
@@ -203,7 +203,7 @@ fn map_graph(graph: syrtis_core::GraphResult) -> TokenContributionData {
     }
 }
 
-fn map_contribution(day: syrtis_core::DailyContribution) -> DailyContribution {
+fn map_contribution(day: tokenbar_core::DailyContribution) -> DailyContribution {
     DailyContribution {
         date: day.date,
         totals: DailyTotals {
@@ -229,7 +229,7 @@ fn map_contribution(day: syrtis_core::DailyContribution) -> DailyContribution {
     }
 }
 
-fn map_breakdown(breakdown: &syrtis_core::TokenBreakdown) -> TokenBreakdown {
+fn map_breakdown(breakdown: &tokenbar_core::TokenBreakdown) -> TokenBreakdown {
     TokenBreakdown {
         input: breakdown.input,
         output: breakdown.output,

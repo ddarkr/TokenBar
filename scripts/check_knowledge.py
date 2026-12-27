@@ -104,7 +104,7 @@ def relative_links(root,p,text):
 def validate(root):
     root=Path(root).resolve(); errors=[]
     files=sorted(p for p in root.rglob('*.md') if not (set(p.relative_to(root).parts)&SKIP))
-    required_adapters = [root/'AGENTS.md', root/'CLAUDE.md', root/'vendor'/'AGENTS.md', root/'landing'/'AGENTS.md']
+    required_adapters = [root/'AGENTS.md', root/'CLAUDE.md', root/'vendor'/'AGENTS.md', root/'crates'/'tokenbar_core'/'AGENTS.md']
     for p in required_adapters:
         label=p.relative_to(root)
         if not p.exists(): errors.append(Issue(label,1,'required adapter file is missing'))
@@ -192,7 +192,7 @@ def validate(root):
     check_last_verified_moves(root,docs,errors)
     return errors
 
-ENGINE_UPSTREAM_LEDGER = Path('crates/syrtis_core/UPSTREAM.md')
+ENGINE_UPSTREAM_LEDGER = Path('crates/tokenbar_core/UPSTREAM.md')
 # Historical provenance links may cite the former fork or upstream paths.
 # They are citations, not claims about current ownership, so only the label
 # must match the target it points at.
@@ -375,9 +375,10 @@ def self_test():
         def root(self,bad=False,parent=None):
             r=Path(tempfile.mkdtemp())
             if parent: r=r/parent/'repo'; r.mkdir(parents=True)
-            (r/'AGENTS.md').write_text('See docs/knowledge/README.md'); (r/'CLAUDE.md').write_text('See AGENTS.md'); (r/'vendor').mkdir(); (r/'landing').mkdir(); (r/'README.md').write_text('[Knowledge](docs/knowledge/README.md)'); (r/'vendor/README.md').write_text('---\nid: vendor-readme\nkind: reference\nstatus: active\nscope: repository\nread_when: ownership\nlast_verified: 2026-07-14\nsources: [internal]\n---\n[Knowledge](../docs/knowledge/vendor-tokscale.md)\n'); (r/'vendor/AGENTS.md').write_text('See docs/knowledge/README.md'); (r/'landing/AGENTS.md').write_text('See docs/knowledge/README.md'); k=r/'docs/knowledge'; k.mkdir(parents=True)
-            (r/'crates/syrtis_core').mkdir(parents=True)
-            (r/'crates/syrtis_core/UPSTREAM.md').write_text('Historical attribution fixture\n')
+            (r/'AGENTS.md').write_text('See docs/knowledge/README.md'); (r/'CLAUDE.md').write_text('See AGENTS.md'); (r/'vendor').mkdir(); (r/'README.md').write_text('[Knowledge](docs/knowledge/README.md)'); (r/'vendor/README.md').write_text('---\nid: vendor-readme\nkind: reference\nstatus: active\nscope: repository\nread_when: ownership\nlast_verified: 2026-07-14\nsources: [internal]\n---\n[Knowledge](../docs/knowledge/vendor-tokscale.md)\n'); (r/'vendor/AGENTS.md').write_text('See docs/knowledge/README.md'); k=r/'docs/knowledge'; k.mkdir(parents=True)
+            (r/'crates/tokenbar_core').mkdir(parents=True)
+            (r/'crates/tokenbar_core/AGENTS.md').write_text('See docs/knowledge/README.md')
+            (r/'crates/tokenbar_core/UPSTREAM.md').write_text('Historical attribution fixture\n')
             rows='\n'.join(f'| `SRC-{i:03d}` | {"local" if i==58 else "plan" if i==57 else "memory"} | topic-{i:03d} | active | public | migrated | doc-{i:03d} | checked |' for i in range(1,59))
             head='---\nid: ledger\nkind: ledger\nstatus: active\nscope: repository\nread_when: migration\nlast_verified: 2026-07-14\nsources: [internal]\nsource_total: 58\nboundary_counts: {memory: 56, plan: 1, local: 1}\n---\n# Ledger\n| source | kind | topic | status | privacy | treatment | destination | verification |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n'
             (k/'ledger.md').write_text(head+rows+'\n\n| verification | result |\n| --- | --- |\n| no-gaps | pass |\n'); (k/'vendor-tokscale.md').write_text('---\nid: vendor\nkind: canonical\nstatus: active\nscope: repo\nread_when: vendor\nlast_verified: 2026-07-14\nsources: [internal]\n---\n# Vendor\n[vendor](../../vendor/README.md)'); (k/'README.md').write_text('---\nid: index\nkind: index\nstatus: active\nscope: repo\nread_when: lookup\nlast_verified: 2026-07-14\nsources: [internal]\n---\n# Index\n[vendor](vendor-tokscale.md)\n[ledger](ledger.md#ledger)')
@@ -443,7 +444,7 @@ def self_test():
                     (overlay/'AGENTS.md').write_text(payload); (overlay/'CLAUDE.md').write_text(payload); (nested/'notes.md').write_text(payload)
                     self.assertEqual(validate(r),[])
         def test_owned_engine_docs_are_checked(self):
-            r=self.root(); engine=r/'crates/syrtis_core'
+            r=self.root(); engine=r/'crates/tokenbar_core'
             (engine/'AGENTS.md').write_text('secret = sk-live-1\n[missing](nope.md)')
             self.assertIn('secret value','\n'.join(map(str,validate(r))))
         def test_absolute_source_path(self):

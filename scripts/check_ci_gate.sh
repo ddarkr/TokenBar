@@ -79,7 +79,7 @@ while :; do
     if [[ "$status" == "none" ]]; then
       if (( elapsed >= grace )); then
         echo "::error::check_ci_gate: no CI run of $wf on main for $sha after ${grace}s."
-        echo "GitHub starts CI only for the head commit of each push to main. Tag the merge commit, not a commit inside the merged branch or the middle of a multi-commit push. Other causes: the runs were never created, the commit is not on main, it only changed landing/ (CI skips those), or it is the appcast commit release.yml pushes itself (a GITHUB_TOKEN push starts no CI)."
+        echo "GitHub starts CI only for the head commit of each push to main. Tag the merge commit, not a commit inside the merged branch or the middle of a multi-commit push. Check that the commit is on main and both push runs were created."
         echo "$recovery"
         exit 1
       fi

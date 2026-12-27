@@ -1,6 +1,6 @@
-# Contributing to Syrtis
+# Contributing to TokenBar
 
-Syrtis welcomes focused fixes, well-supported bug reports, and carefully scoped improvements. This document is the public entry point for contributors; it explains how to prepare a change and routes durable project facts to the repository knowledge base.
+TokenBar welcomes focused fixes, well-supported bug reports, and carefully scoped improvements. This document is the public entry point for contributors; it explains how to prepare a change and routes durable project facts to the repository knowledge base.
 
 > [`docs/knowledge/`](docs/knowledge/README.md) is the canonical source for architecture, verification, workflow, vendor, release, and maintenance decisions. If this guide and an execution source disagree, verify the execution source and update the canonical knowledge rather than copying a second version here.
 
@@ -20,15 +20,15 @@ Syrtis welcomes focused fixes, well-supported bug reports, and carefully scoped 
 
 ## Before you start
 
-Syrtis is in a maintenance phase. User-visible correctness, missing or stale data, cache invalidation, the Rust-to-Swift contract, and release-chain failures take priority over broad client expansion or large UI redesigns. The rolling tokscale inventory in [issue #45](https://github.com/Nanako0129/syrtis/issues/45) is a decision surface, not a promise to implement every listed item.
+Prioritize incorrect or missing usage, stale data, cache invalidation, the Rust-to-Swift contract, and release failures over broad client expansion or major UI redesigns.
 
 | Proposed contribution | Expected first step |
 |---|---|
 | Wrong or missing usage, cost, quota, or hidden-client data | Describe a minimal reproduction, the expected value, and the affected client or report |
 | Parser, cache, deduplication, aggregation, or FFI correction | Identify the producing layer and the smallest deterministic old-fail/new-pass fixture |
-| Narrow upstream tokscale fix | Compare the current upstream diff with the shared engine and its `UPSTREAM.md` ledger |
+| Narrow upstream tokscale fix | Compare the current upstream diff with the local engine and its `UPSTREAM.md` ledger |
 | New client, broad UI redesign, or major product expansion | Open a discussion or focused issue before implementation |
-| Release, Sparkle, Homebrew, or migration change | Describe the affected delivery surface; publishing remains maintainer-controlled |
+| Release, signing, or migration change | Describe the affected delivery surface; publishing remains maintainer-controlled |
 
 See the current priority order in [`docs/knowledge/current-state.md`](docs/knowledge/current-state.md) before treating an inventory item as committed work.
 
@@ -43,28 +43,27 @@ If you use an automated coding client, it must also follow [`AGENTS.md`](AGENTS.
 | Rust, C ABI, Swift data flow, reports, or filters | [`architecture.md`](docs/knowledge/architecture.md) and [`verification.md`](docs/knowledge/verification.md) |
 | Branches, commits, review, or integration | [`workflow.md`](docs/knowledge/workflow.md) and [`communication.md`](docs/knowledge/communication.md) |
 | Tests, fixtures, cache invalidation, or UX acceptance | [`verification.md`](docs/knowledge/verification.md) |
-| Syrtis engine, usage persistence, or upstream-derived parsers | [`architecture.md`](docs/knowledge/architecture.md) and [`vendor-tokscale.md`](docs/knowledge/vendor-tokscale.md) |
-| Sparkle, appcast, Homebrew, Pages, or release notes | [`release.md`](docs/knowledge/release.md) and [`workflow.md`](docs/knowledge/workflow.md) |
-| Landing site structure, deployment, or product claims | [`landing/AGENTS.md`](landing/AGENTS.md) and [`release.md`](docs/knowledge/release.md) |
+| TokenBar engine, usage persistence, or upstream-derived parsers | [`architecture.md`](docs/knowledge/architecture.md) and [`vendor-tokscale.md`](docs/knowledge/vendor-tokscale.md) |
+| GitHub Releases, signing, notarization, or release notes | [`release.md`](docs/knowledge/release.md) and [`workflow.md`](docs/knowledge/workflow.md) |
 
-Durable architecture, verification, workflow, and release facts belong in `docs/knowledge/`. The engine lives in [`crates/syrtis_core`](crates/syrtis_core), with its inherited upstream baseline and patch history retained in [`UPSTREAM.md`](crates/syrtis_core/UPSTREAM.md). Engine and app changes are one Syrtis change; there is no separate engine pin or publication gate. Preserve MIT attribution. Name C ABI changes and notify the Windows port under the `ctb.h` signature rule. Consumer gates re-establish build-decoder compatibility, and the engine's LocalOnly, CostCoverage, embedded-cost, and partial-estimation semantics are not claimed to have reached Swift.
+Durable architecture, verification, workflow, and release facts belong in `docs/knowledge/`. The engine lives in [`crates/tokenbar_core`](crates/tokenbar_core), with its inherited upstream baseline and patch history retained in [`UPSTREAM.md`](crates/tokenbar_core/UPSTREAM.md). Engine and app changes are one TokenBar change; there is no separate engine pin or publication gate. Preserve the original authors’ MIT attribution in [`LICENSE`](LICENSE) and inherited upstream notices. Name C ABI changes and notify the Windows port under the `ctb.h` signature rule. Consumer gates re-establish build-decoder compatibility, and the engine's LocalOnly, CostCoverage, embedded-cost, and partial-estimation semantics are not claimed to have reached Swift.
 
 ## Development environment
 
-The supported application target is Apple Silicon on macOS 14 or later. Building it needs Swift 6.2 or newer (Xcode 26+), which is a separate thing from that target and stricter than it: the Liquid Glass surfaces are compiled against the macOS 26 SDK, and `if #available(macOS 26.0, *)` guards them at runtime rather than at compile time, so an older toolchain cannot type-check them at all. `Package.swift` declares `swift-tools-version: 6.0`, which is the manifest format and not the floor — `Sources/Syrtis/GlassBackground.swift` states the floor with a `#error` so an older toolchain fails on that line instead of on the symbols it cannot see. CI uses stable Rust. Clone with `--recurse-submodules`, or run `git submodule update --init --recursive` before building. Run build and Swift commands from the repository root because the Rust static-library search path in [`Package.swift`](Package.swift) is relative.
+TokenBar runs on Apple Silicon with macOS 14 or later. Building requires Xcode 27 with the macOS 27 SDK for the glass panel APIs, plus stable Rust. The engine is part of this checkout. Run commands from the repository root because the Rust static-library search path in [`Package.swift`](Package.swift) is relative.
 
 Build the Rust static library first, link the Swift package, and run the UI-free contract checks:
 
 ```bash
 make build
-swift run Syrtis --selftest
-swift run Syrtis --smoke
+make selftest
+swift run --build-system native TokenBar --smoke
 ```
 
-Use `make run` to build and launch Syrtis. For ordinary popover or interaction acceptance that does not require `.app` bundle semantics, use:
+Use `make run` to build and launch TokenBar. For ordinary popover or interaction acceptance that does not require `.app` bundle semantics, use:
 
 ```bash
-swift run Syrtis --open-popover
+swift run --build-system native TokenBar --open-popover
 ```
 
 These commands are onboarding checks, not the complete gate for every change. The canonical change-specific gates are in [`docs/knowledge/verification.md`](docs/knowledge/verification.md).
@@ -75,7 +74,7 @@ Create a topic branch from the current upstream `main` branch, and keep each bra
 
 | Area | Convention |
 |---|---|
-| Branch name | `<type>/<kebab-summary>`, where `type` is the Conventional Commit prefix of the branch's primary concern — the type its pull-request title carries (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `build`, `perf`, or any other prefix this repository's commits already use; the list is not closed) — such as `fix/registry-sleep-cancellation` or `docs/contributing-guide`. Supporting commits on the branch may use other types. The same rule applies in Syrtis-Windows and tokscale-core. Existing `<type>-<summary>` branches keep their names. |
+| Branch name | `<type>/<kebab-summary>`, where `type` is the Conventional Commit prefix of the branch's primary concern — the type its pull-request title carries (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `build`, `perf`, or any other prefix this repository's commits already use; the list is not closed) — such as `fix/registry-sleep-cancellation` or `docs/contributing-guide`. Supporting commits on the branch may use other types. Existing `<type>-<summary>` branches keep their names. |
 | Commit subject | `type(scope): imperative subject` |
 | Commit scope | One reviewable concern; do not mix unrelated cleanup with the functional change |
 | Submission | Open a pull request for the completed topic; core, FFI, vendor, contract, release-chain, user-visible, or multi-file changes require full review |
@@ -88,7 +87,7 @@ Create a topic branch from the current upstream `main` branch, and keep each bra
 
 > **Pre-aggregation:** Do not try to subtract a client after contributions have been combined into a mixed aggregate. Pass non-empty filters to the producer while client identity is still available, and preserve the documented `nil` or empty-list semantics across Swift, C, and Rust.
 
-> **Engine ownership:** `crates/syrtis_core` is Syrtis-owned source, not a submodule or a separately released dependency. Modify parsers, storage, pricing, and reports here and verify them with `tb_core_ffi` and Swift. Preserve upstream attribution and regression evidence. Do not commit or push without explicit approval.
+> **Engine ownership:** `crates/tokenbar_core` is TokenBar-owned source, not a submodule or a separately released dependency. Modify parsers, storage, pricing, and reports here and verify them with `tb_core_ffi` and Swift. Preserve upstream attribution and regression evidence. Do not commit or push without explicit approval.
 
 | Change class | Required evidence or treatment |
 |---|---|
@@ -98,7 +97,6 @@ Create a topic branch from the current upstream `main` branch, and keep each bra
 | Rust-to-Swift payload changes | C header, Rust mapper, Swift decoder or model, and end-to-end parity or smoke evidence |
 | UI lifecycle changes | Evidence that closing the popover or settings window stops polling and background rendering |
 | Product or repository documentation | Relative links, canonical ownership, public-safe wording, and the documentation gate |
-| Landing-only changes | Aligned English and `zh-tw` content plus the package build declared under `landing/` |
 
 ## Verification
 
@@ -113,7 +111,7 @@ Select evidence that proves the behavior being changed. A live app run without t
 | FFI contract | Run the Rust and Swift gates, `--selftest`, and `--smoke`; verify ownership and envelope shape |
 | Popover, lens, keyboard, scroll, or appearance | Use the [local UX acceptance path](docs/knowledge/verification.md#local-build-and-ux-acceptance) and record the interaction checked |
 | Local icon, `Info.plist`, `LSUIElement`, or autostart behavior | Use the bundle-only path in the verification contract and record cleanup of temporary artifacts |
-| Homebrew, stable Sparkle update, or formal install path | Validate `/Applications/Syrtis.app` as documented; do not substitute the temporary `dist/Syrtis.app` |
+| Manual installation or upgrade from GitHub Releases | Validate `/Applications/TokenBar.app` as documented; do not substitute the temporary `dist/TokenBar.app` |
 
 If a smoke or live check is limited by local credentials, session data, or a provider response, report that environmental limitation separately. Do not use it to replace or invalidate hermetic evidence.
 
@@ -143,7 +141,7 @@ Contributors may use the normal fork and pull-request flow. Submission is a prop
 | Authorship | Rebase-and-merge preserves contributor authorship; no `Co-Authored-By` trailer is required |
 | Credit | Public credit follows actual code, reproduction, logs, or root-cause evidence and names contributors by GitHub handle |
 | Integration | Maintainers control merge or fast-forward changes into `main` |
-| Release | Tags, GitHub Releases, appcast changes, Homebrew updates, and published assets remain maintainer-controlled |
+| Release | Tags, GitHub Releases, generated release notes, and published assets remain maintainer-controlled |
 
 ## Public repository safety
 

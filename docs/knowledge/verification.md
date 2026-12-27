@@ -4,15 +4,15 @@ id: kb-verification
 kind: canonical
 scope: repository
 read_when: changing runtime code, running a local build or UX acceptance, parser output, cache behavior, FFI contracts, or this knowledge tree
-last_verified: 2026-11-07
-sources: [".github/workflows/ci.yml", ".github/workflows/ci-release.yml", "Makefile", "Package.swift", "scripts/bundle.sh", "Sources/Syrtis/ClientTray.swift", "Sources/Syrtis/StatusItemController.swift", "Sources/Syrtis/MenuBarTextColor.swift", "Sources/Syrtis/Views/AgentIconView.swift", "Sources/Syrtis/Views/SettingsPanel.swift", "Sources/Syrtis/SelfTest.swift", "Sources/CrossCheckHarness/main.swift", "Sources/TokenBarCore/AgentUsage.swift", "Sources/Syrtis/ClaudeExtraRoots.swift", "crates/tb_core_ffi/src/agent_account_scope.rs", "crates/tb_core_ffi/src/agent_quota_history.rs", "crates/tb_core_ffi/src/agent_kiro.rs", "crates/tb_core_ffi/src/kiro_integrations.rs", "crates/tb_core_ffi/src/extra_scan_paths.rs", "docs/knowledge/plans/provider-quota-pace.md", "docs/knowledge/plans/codex-historical-pace-v2.md", "public TokenBar-Windows PR #7", "public Syrtis PR #114", "public TokenBar-Windows PR #12", "AGENTS.md", "memory-derived hermetic verification practice", "memory-derived local build indexing incident"]
+last_verified: 2026-12-27
+sources: [".github/workflows/ci.yml", ".github/workflows/ci-release.yml", "Makefile", "Package.swift", "scripts/bundle.sh", "Sources/TokenBar/ClientTray.swift", "Sources/TokenBar/StatusItemController.swift", "Sources/TokenBar/MenuBarTextColor.swift", "Sources/TokenBar/Views/AgentIconView.swift", "Sources/TokenBar/Views/SettingsPanel.swift", "Sources/TokenBar/SelfTest.swift", "Sources/CrossCheckHarness/main.swift", "Sources/TokenBarCore/AgentUsage.swift", "Sources/TokenBar/ClaudeExtraRoots.swift", "crates/tb_core_ffi/src/agent_account_scope.rs", "crates/tb_core_ffi/src/agent_quota_history.rs", "crates/tb_core_ffi/src/agent_kiro.rs", "crates/tb_core_ffi/src/kiro_integrations.rs", "crates/tb_core_ffi/src/extra_scan_paths.rs", "docs/knowledge/plans/provider-quota-pace.md", "docs/knowledge/plans/codex-historical-pace-v2.md", "public TokenBar-Windows PR #7", "public Syrtis PR #114", "public TokenBar-Windows PR #12", "AGENTS.md", "memory-derived hermetic verification practice", "memory-derived local build indexing incident"]
 ---
 
 # Verification contract
 
 ## 文件目的
 
-這份文件把 Syrtis 的驗證分成 deterministic fixture、跨語言契約、runtime smoke、cache invalidation 與 repository hygiene。目標不是堆命令，而是讓每個修正都證明「舊行為會失敗、新行為正確、常見資料不回歸」。
+這份文件把 TokenBar 的驗證分成 deterministic fixture、跨語言契約、runtime smoke、cache invalidation 與 repository hygiene。目標不是堆命令，而是讓每個修正都證明「舊行為會失敗、新行為正確、常見資料不回歸」。
 
 ## 目錄
 
@@ -107,7 +107,7 @@ PT0 的 hermetic authorities are Rust last-good and binding decisions, refresh s
 | Phase 1 source lane | 以可控制的排隊 fixture 證明 aged graph 等待期間被另一工作更新後只 compute 一次；forced graph 等舊 scan 完成後必須獨立讀到 request 後的新輸入，而非 join／cache settle。Extra roots／Claude exclusions 在排隊與 scan 中變更時，分別驗證新 scope capture 與舊 generation publication rejection，並保留 current-generation 成功的 control。 |
 | Recent visitor parity | Pending engine 的 recent path 與 materialized oracle 在相同時間窗逐則比對 identity、timestamp、token lanes、provider／model／trace 與 cost semantics；涵蓋 Synthetic gateway、alias、empty ID 與 dedup／authority，不以只有總量相同代替 exact parity。 |
 | Real WAL mutation | 使用真實 SQLite WAL transaction 做 update／delete／insert，明確斷言 main DB bytes、mtime、size 不變而 graph／report／tail 更新；另驗 cold／warm、NULL／empty exclusions、巨大無關 content 不進 projection，以及原始 typed row 無效時仍按原契約拒絕。 |
-| Tray demand and cancellation | UI-free acceptance 鎖定 rate 的唯一 owner、static sand／動畫／tokens-per-min predicates、graph 的 title／visible client items／Discord predicates、重新有 demand 立即 fetch、last-good 保留，以及取消／replacement 後完成的 payload 不發布。獨立 30 秒 quota-staleness render 在無 graph／rate demand 時仍運作；真實 native UI lifecycle 另驗，不由 predicate tests 代替。 |
+| Tray demand and cancellation | UI-free acceptance 鎖定 rate 的唯一 owner、static meter／動畫／tokens-per-min predicates、graph 的 title／visible client items predicates、重新有 demand 立即 fetch、last-good 保留，以及取消／replacement 後完成的 payload 不發布。獨立 30 秒 quota-staleness render 在無 graph／rate demand 時仍運作；真實 native UI lifecycle 另驗，不由 predicate tests 代替。 |
 | Compact quota wire | Rust folds 與 Swift attribution fixtures 對 exact half-open windows／cycle、declared account/model scope、assigned／excluded／unassigned、undated／turn counts、coverage、last-good 與 coherent pricing generation 驗證；實際 Swift → C ABI → Rust smoke 解碼 compact response 並釋放每個 native pointer，不以 mock echo 取代 contract。 |
 | Demand scheduler | 隔離 bundled selftest 驗證共享 ingestion、exact producer scopes、30 秒 active／5 分鐘 idle verification、dirty debounce、manual postrequest barrier、clock-only expiry 可越過被阻塞的 source verification、scope replacement／final close 的 late publication rejection、ordinary-query／quota pins、pricing expiry、midnight／timezone 與 lazy expanded-model demand。首張 graph 在 blocked union capture 前發布；side capture 借用 installed token 時不提早釋放，root replacement 與 query completion 後僅釋放一次。 |
 | Calendar bar rollover | 同一份 payload 在午夜前後，All years／目前年度的 Model 與 Agent bars 都前移一個日曆日；今天無 metric activity 時為空 bar，移出的首日不再計入 token／price。另驗 message-only、empty payload、跨年與其他年度的 selected-client metric anchor，不把 scheduler query 次數當成可見日期範圍正確的證據。 |
@@ -119,7 +119,7 @@ PT0 的 hermetic authorities are Rust last-good and binding decisions, refresh s
 | Native source hints | Fixture 驗證 missing-root recovery、scope-exact siblings、owned sidecar／temporary basename grammar、WAL、invalid UTF-8 fallback、native byte identity、lost events、bounded coalescing 與 stopped／replaced callbacks；實際 app 開關 demand 另驗 FSEvents callback／retain／release 的非 MainActor execution，不以 filter tests 代替 native stream lifecycle。 |
 | Native hint descriptor headroom | 真實 FSEvents fixture 以一個 parent 與 40 個 nested anchors 重複 install／stop 三次；watching 時 descriptor 增量小於 32，stop 後增量小於 8。另驗 nested source events、missing-root recovery、prefix siblings 與 unrelated sibling rejection。舊 anchor 集合的 collapse assertion 與三次 native headroom checks 皆失敗，compact anchors 通過；不以單純 anchor 數量代替 native resource 驗證。 |
 | Producer-aware hints | Restrictive OMP roots suppress irrelevant regular-file events but preserve JSONL changes, directory creation, rename, symlink, overflow, unknown flags and recovery. An admitted `.jsonl` symlink to a non-JSONL physical target must keep target-change delivery and known-source verification. Cover same-root targets, another selected root, and a selected target root reached through a directory symlink; an unrelated restrictive root must still suppress noise. Also cover non-OMP primary and parser-dependency aliases into direct and directory-aliased OMP roots: real FSEvents must deliver physical-target mutations while suppressing unrelated files. Forward the actual native target hint through synchronization and verify all seven report kinds reflect the append. Overlapping permissive producers and exact dependencies override suppression; old manifests remain permissive. Real native streams must show a permissive control receiving the noise event while the restrictive stream suppresses it, and both valid input delivery and stop behavior must still work. FSEvents may coalesce creation and modification flags, so a modified JSONL file can legitimately request topology discovery; a rename or unknown-flag bypass alone does not exercise restrictive-policy admission. |
-| Extra scan roots | `crates/tb_core_ffi/src/extra_scan_paths.rs` builds a real `LocalSourceContext` pointed at a temp `home_dir` and writes real fixture `.jsonl` files under a second temp root, then calls `set_from_json` and re-derives `report_options`/`parse_options` — no mock scanner. Because Claude's dedup key (`{message.id}:{requestId}`) does not include the source root, every fixture states which content relationship it exercises: id-disjoint (extra root sums with the primary), duplicate dedup key across two roots (total unchanged), and the same path registered twice (canonical dedup, unchanged). Coverage: adding an id-disjoint extra root increases the total and removing/never-calling the setter reproduces pre-feature behavior exactly (`scanner_settings.extra_scan_paths` equals `ScannerSettings::default()`'s empty map); mutating the extra fixture's token count is demonstrated red-then-green by reverting the `report_options`/`parse_options` wiring and rerunning the suite, which turns 7 of the 12 cases red while exactly the five that do not depend on the wiring stay green (duplicate dedup key, malformed JSON, file-as-root, never-call, and unsupported client id) — that boundary is the expected one; a path is registered whenever it can still become a readable directory, so an absent root stays in the registry and a later scan picks it up with no second setter call (the regression creates the directory and its fixture after registering and asserts the total moves 0 → 100), while a path that can never be a scan root — empty, relative, or an existing non-directory — is rejected and kept out, with the file-as-root case using a real parseable transcript so that a regression would show up as its contents entering the totals rather than as a shape mismatch; an unsupported client id is rejected before any path is counted; none of these panic or block the rest of the registry; malformed JSON returns a structured error and leaves the registry untouched; a warm `tb_graph` cache cannot hide a newly registered root, by two separate mechanisms that are tested separately — `local_source_change_token` moves once the root's files enter the scan set, which covers a cache entry that has aged past its window, and `lib.rs`'s `setting_extra_scan_paths_drops_the_caches_that_could_answer_from_the_old_roots` covers the window itself by seeding `GRAPH_CACHE` and the tail stamp, driving the real `extern "C"` setter, and asserting both are gone; that test drives the FFI entry point rather than `set_from_json` because the invalidation hangs off the wrapper, and deleting the `invalidate_scan_caches()` call turns it red; `a_scan_that_started_before_a_root_change_does_not_publish_its_result` covers the third window, an in-flight scan publishing after the clear, by taking the generation as a scan would, moving it through the real setter rather than by bumping the counter directly, and asserting both `publish_graph` and `stamp_tick_if_current` refuse — with a same-generation control so a guard that refused everything could not pass; its three mutation targets (each guard's generation check, and the bump itself) were each removed and each turned it red; and a config dir's `projects` and `transcripts` sub-roots both contribute (id-disjoint), proving neither sub-path is silently dropped. `Sources/Syrtis/SelfTest.swift`'s Claude-extra-scan-roots section is Swift-only and does not call the FFI (the live process re-reads `HOME` from the environment, so Swift cannot point it at a temp root); it covers `ClaudeExtraRoots.expand`'s two-sub-root output, `payloadJSON`'s exact wire shape (one dir, multiple dirs, an explicit empty array on `[]` rather than an absent key, and dedup of a repeated dir), and the `isRejectedRoot`/`isMissing` path-sanity predicates. |
+| Extra scan roots | `crates/tb_core_ffi/src/extra_scan_paths.rs` builds a real `LocalSourceContext` pointed at a temp `home_dir` and writes real fixture `.jsonl` files under a second temp root, then calls `set_from_json` and re-derives `report_options`/`parse_options` — no mock scanner. Because Claude's dedup key (`{message.id}:{requestId}`) does not include the source root, every fixture states which content relationship it exercises: id-disjoint (extra root sums with the primary), duplicate dedup key across two roots (total unchanged), and the same path registered twice (canonical dedup, unchanged). Coverage: adding an id-disjoint extra root increases the total and removing/never-calling the setter reproduces pre-feature behavior exactly (`scanner_settings.extra_scan_paths` equals `ScannerSettings::default()`'s empty map); mutating the extra fixture's token count is demonstrated red-then-green by reverting the `report_options`/`parse_options` wiring and rerunning the suite, which turns 7 of the 12 cases red while exactly the five that do not depend on the wiring stay green (duplicate dedup key, malformed JSON, file-as-root, never-call, and unsupported client id) — that boundary is the expected one; a path is registered whenever it can still become a readable directory, so an absent root stays in the registry and a later scan picks it up with no second setter call (the regression creates the directory and its fixture after registering and asserts the total moves 0 → 100), while a path that can never be a scan root — empty, relative, or an existing non-directory — is rejected and kept out, with the file-as-root case using a real parseable transcript so that a regression would show up as its contents entering the totals rather than as a shape mismatch; an unsupported client id is rejected before any path is counted; none of these panic or block the rest of the registry; malformed JSON returns a structured error and leaves the registry untouched; a warm `tb_graph` cache cannot hide a newly registered root, by two separate mechanisms that are tested separately — `local_source_change_token` moves once the root's files enter the scan set, which covers a cache entry that has aged past its window, and `lib.rs`'s `setting_extra_scan_paths_drops_the_caches_that_could_answer_from_the_old_roots` covers the window itself by seeding `GRAPH_CACHE` and the tail stamp, driving the real `extern "C"` setter, and asserting both are gone; that test drives the FFI entry point rather than `set_from_json` because the invalidation hangs off the wrapper, and deleting the `invalidate_scan_caches()` call turns it red; `a_scan_that_started_before_a_root_change_does_not_publish_its_result` covers the third window, an in-flight scan publishing after the clear, by taking the generation as a scan would, moving it through the real setter rather than by bumping the counter directly, and asserting both `publish_graph` and `stamp_tick_if_current` refuse — with a same-generation control so a guard that refused everything could not pass; its three mutation targets (each guard's generation check, and the bump itself) were each removed and each turned it red; and a config dir's `projects` and `transcripts` sub-roots both contribute (id-disjoint), proving neither sub-path is silently dropped. `Sources/TokenBar/SelfTest.swift`'s Claude-extra-scan-roots section is Swift-only and does not call the FFI (the live process re-reads `HOME` from the environment, so Swift cannot point it at a temp root); it covers `ClaudeExtraRoots.expand`'s two-sub-root output, `payloadJSON`'s exact wire shape (one dir, multiple dirs, an explicit empty array on `[]` rather than an absent key, and dedup of a repeated dir), and the `isRejectedRoot`/`isMissing` path-sanity predicates. |
 
 > **Quota account-scope evidence boundary：** Legacy development Keychain path 仍被架構禁止。本次 test refactor 的 production-prefix byte freeze 只證明這次沒有新增或修改 production bytes；compiler／build 只能證明 module 被編譯並符合型別與連結契約，不能自動證明未來不會重新引入 Keychain query。Source／Cargo spelling scan 不是 behavioral guard，因此不列入此 fixture contract。
 
@@ -142,8 +142,8 @@ The current CI runtime sources are [`.github/workflows/ci.yml`](../../.github/wo
 ```bash
 cargo build --release
 swift build --build-system native
-make selftest          # = swift run --build-system native Syrtis --selftest -AppleLanguages "(en)"
-swift run --build-system native Syrtis --smoke
+make selftest          # = swift run --build-system native TokenBar --selftest -AppleLanguages "(en)"
+swift run --build-system native TokenBar --smoke
 ```
 
 每一項都跑 debug configuration 的 bare executable，`Bundle.main.bundleIdentifier` 因此是 nil。凡是以那個差異為條件的值，在 suite 看得到的地方是一種樣子、在出貨的地方是另一種樣子，而任何 source scan 都關不掉這個缺口（#146 寫過三道、三道都被繞過，缺口不在原始碼文字裡）。CI 因此在 push 到 main 時多跑一次 `make selftest-bundled`：release build、裝進 `.app`、從 bundled binary 執行同一套 suite。
@@ -152,7 +152,7 @@ bundle identity 是這個 target 唯一的旋鈕，而它在兩個危害之間�
 
 所以本機預設是拋棄式的 `com.nyanako.tokenbar.selftest`，而**那是比較弱的 gate**：它抓得到以「identifier 為 nil」為條件的值，抓不到以出貨字串本身為條件的值——後者在本機走安全分支，只有裝起來之後才走另一條。CI 用 `make selftest-bundled SELFTEST_BUNDLE_ID=` 補上，空值代表「`scripts/bundle.sh` 的預設」也就是出貨 identifier；runner 是拋棄式的、沒有安裝版可污染，開發者的 Mac 有。空值而非再寫一次字面值，是為了讓未來改名只有一處要動、不會把這道 gate 無聲地弱化成對不上的字串。
 
-app 名稱**不是**第二個旋鈕。它一度是，而那等於把同一個逃脫換一個屬性重演一次：以 `CFBundleName == "Syrtis"` 或 bundle URL 結尾為條件的值，在叫別的名字的 gate 裡會走安全分支。所以它組出來的是貨真價實的 `Syrtis.app`，改用 `OUT_DIR=dist/selftest` 讓路，順便仍然不會覆蓋手動建的 `dist/Syrtis.app`。
+app 名稱**不是**第二個旋鈕。它一度是，而那等於把同一個逃脫換一個屬性重演一次：以 `CFBundleName == "TokenBar"` 或 bundle URL 結尾為條件的值，在叫別的名字的 gate 裡會走安全分支。所以它組出來的是貨真價實的 `TokenBar.app`，改用 `OUT_DIR=dist/selftest` 讓路，順便仍然不會覆蓋手動建的 `dist/TokenBar.app`。
 
 與正式發版 bundle 仍然不同、且**不打算**逐輪 review 才發現的部分：安裝路徑（`dist/selftest/` 而非 `/Applications/`）、version 與 build number（用 `bundle.sh` 預設，正式值由 `release.yml` 傳入）、簽章（ad-hoc 而非 Developer ID）。以這三者為條件的值超出這道 gate 能觀察的範圍，任何本機組裝的 bundle 都關不掉，只有安裝 notarized build 才行。這裡**觀察得到**的是 identifier、名稱，以及 release configuration 本身。
 
@@ -167,13 +167,13 @@ cargo fmt --all -- --check
 cargo test
 cargo clippy --workspace --all-targets
 make build
-make selftest          # = swift run --build-system native Syrtis --selftest -AppleLanguages "(en)"
-swift run --build-system native Syrtis --smoke
+make selftest          # = swift run --build-system native TokenBar --selftest -AppleLanguages "(en)"
+swift run --build-system native TokenBar --smoke
 ```
 
 `cargo test` and `cargo clippy --workspace --all-targets` are local full code-change gates. CI's Rust-build subset runs `cargo test -p tb_core_ffi --locked` and `cargo clippy -p tb_core_ffi --all-targets --locked --no-deps`; neither replaces workspace engine verification. The owned engine retains `#![deny(clippy::all)]` and the repository pins its Rust toolchain. A cached-library PR skips rebuilding unchanged Rust inputs.
 
-CI 的 `Usage performance smoke` 在相同 Rust cache-miss／main-push 條件下，額外執行 `cargo test -p syrtis-core --release --locked --test performance -- --ignored --nocapture`。它用清空環境的 child process 與 temporary home／usage root，固定 UTC、四個 Rayon workers、cache-only pricing，不掃使用者資料或呼叫 provider。64 個 Claude files 共 4,096 events，分別檢查 cold sync＋read、warm sync＋三次 graph、32 次 64-event recent queries、單檔新增 event 的 targeted sync＋read；每個階段同時斷言 exact row／token totals，避免更少的輸出被誤認為更快。
+CI 的 `Usage performance smoke` 在相同 Rust cache-miss／main-push 條件下，額外執行 `cargo test -p tokenbar-core --release --locked --test performance -- --ignored --nocapture`。它用清空環境的 child process 與 temporary home／usage root，固定 UTC、四個 Rayon workers、cache-only pricing，不掃使用者資料或呼叫 provider。64 個 Claude files 共 4,096 events，分別檢查 cold sync＋read、warm sync＋三次 graph、32 次 64-event recent queries、單檔新增 event 的 targeted sync＋read；每個階段同時斷言 exact row／token totals，避免更少的輸出被誤認為更快。
 
 取樣前設定的粗略 budgets 分別為 30／15／15／15 秒；step timeout 五分鐘涵蓋 compilation。測試預設 ignored，只有明示 release gate 執行；耗時與 JSON summary 留在 CI log。初次本機 synthetic smoke 的四階段為 250／149／141／119 ms，所有數值一致。這道 gate 針對大幅退化，不比較不同 runners 的微小差異，不涵蓋 RSS、GUI latency、SQLite clients 或真實 corpus，亦不取代完整 workspace correctness suite。`crates/**` 與 workflow 已在現有 Rust library cache key 中，改 smoke 內容不會誤用先前通過的 library entry。
 
@@ -183,8 +183,8 @@ Live account-scope smoke必須在hermetic security suite通過後才執行，且
 |---|---|
 | Rust | Release static library builds from the current source |
 | Swift | SwiftPM links against the freshly built library from repository root |
-| Selftest | UI-free TokenBarCore assertions pass。部分斷言逐字比對英文 UI 文案，因此語系必須鎖定 `en`（用 `make selftest`，或自行帶 `-AppleLanguages "(en)"`）；在中文系統上直接跑 `swift run --build-system native Syrtis --selftest` 會因 `Format` 輸出中文而假性失敗，入口會先印出提示 |
-| Bundled selftest | 同一套 suite 從 `dist/selftest/Syrtis.app` 的 release binary 通過（`make selftest-bundled`），證明斷言看到的是出貨 configuration。CI 只在 push 到 main 時跑（`.github/workflows/ci-release.yml`，與 `ci.yml` 平行；打 tag 前兩個 run 都要綠），並以 `SELFTEST_BUNDLE_ID=` 帶出貨 identifier；本機預設拋棄式 identifier＝較弱版本。斷言數少於 debug run（`#if DEBUG` 的部分不存在），不是超集 |
+| Selftest | UI-free TokenBarCore assertions pass。部分斷言逐字比對英文 UI 文案，因此語系必須鎖定 `en`（用 `make selftest`，或自行帶 `-AppleLanguages "(en)"`）；在中文系統上直接跑 `swift run --build-system native TokenBar --selftest` 會因 `Format` 輸出中文而假性失敗，入口會先印出提示 |
+| Bundled selftest | 同一套 suite 從 `dist/selftest/TokenBar.app` 的 release binary 通過（`make selftest-bundled`），證明斷言看到的是出貨 configuration。CI 只在 push 到 main 時跑（`.github/workflows/ci-release.yml`，與 `ci.yml` 平行；打 tag 前兩個 run 都要綠），並以 `SELFTEST_BUNDLE_ID=` 帶出貨 identifier；本機預設拋棄式 identifier＝較弱版本。斷言數少於 debug run（`#if DEBUG` 的部分不存在），不是超集 |
 | Smoke | Every C ABI entry point decodes or reports an intentional error envelope；account-scope path不得存取Keychain或顯示credential authorization UI |
 | Account-scope storage | Hermetic security tests先證明permission、path、locking、atomicity與recovery；live smoke只驗證shipping data flow不彈授權UI，不取代fixture correctness |
 | Windows secure storage | M19-B0證明Native candidate與核准Windows security/storage semantic source等價；M19-B1又在hosted Windows x64 runtime執行CNG、owner／exact protected DACL、final-component reparse、file identity、exclusive no-delete-share lock、replace、quarantine、legacy upgrade與error-privacy tests。合併後的exact Windows source另在real ARM64 Windows通過351項Rust tests、12-case provider-v3 CrossCheck、ARM64 PE checks與synthetic WinUI startup；macOS tests與GitHub ARM64 cross-package都不取代這些runtime assertions |
@@ -363,7 +363,7 @@ A separate isolated synthetic `DashboardModel → LocalUsageScheduler → LiveUs
 
 Real C ABI synthetic OpenCode v1／v2／hybrid 的 cold／warm graph、model、hourly、Agents、rate、trace、exclusions 與 compact quota attribution 已驗證；WAL-only update／delete／insert 在 main DB bytes、mtime、size 不變時仍更新 reports，並覆蓋 partial failure／last-good、retention 與 pointer ownership。實際 Swift → C ABI → Rust scheduler smoke 驗證各 report、exact scope、cost、rate／trace clock、source-free quota、watch manifest、warm lease identity、forced synchronization、release 與 `tb_free` decoding。Fresh pending-source static library 的隔離 debug `.app --selftest` 已通過完整 suite；較早的 debug／release bare selftest 是 Phase 1 歷史證據，不代替目前 bundled release gate。
 
-Native demo popover 已實際開啟並檢視；own-process accessibility 在無 graph demand 的 rate／quota title 得到 `25.5K/m`／`16%`，static cat／sand 的 hidden title 均為空。Menu extra 位於螢幕外，裁切圖沒有可見 icon，因此不宣稱 tray icon pixel appearance 已驗證。這些 deterministic 初始狀態不取代 shipping-identifier preference persistence 或 bundled selftest。
+Native demo popover 已實際開啟並檢視；own-process accessibility 在無 graph demand 的 rate／quota title 得到 `25.5K/m`／`16%`，當時的 static cat／舊版圖示 的 hidden title 均為空。Menu extra 位於螢幕外，裁切圖沒有可見 icon，因此不宣稱 tray icon pixel appearance 已驗證。這些 deterministic 初始狀態不取代 shipping-identifier preference persistence 或 bundled selftest。
 
 上述 Phase 1 是先前 pending-source integration 的歷史證據，不代替 ordinary checkout gate。現在 local fork pin 的實測另記如下；Windows Rust 1.96.1 runtime 尚未執行，macOS 證據不能代替。實際 current-corpus 冷／暖／升級輸出比較、四對 old／new 資源量測、release app 60 分鐘 steady-state 與 memory／CPU／I/O 目標仍未驗收。Safe fixture 的短程 app smoke 不得視為這些資源目標的證據。`last_verified` 記錄本次核對日期，不代表未執行的 product gates 已通過。
 
@@ -408,7 +408,7 @@ These runs prove graph publication, not GUI appearance or sustained resource acc
 
 ### Incremental source synchronization experiment
 
-The [live Codex append regression](../../crates/syrtis_core/src/store_query_index_tests.rs) advances the file after fingerprint capture on both initial and incremental reads. It checks the first report, exact resume offset, once-only catch-up and rollback on a rewritten prefix, truncation or a growing unterminated record.
+The [live Codex append regression](../../crates/tokenbar_core/src/store_query_index_tests.rs) advances the file after fingerprint capture on both initial and incremental reads. It checks the first report, exact resume offset, once-only catch-up and rollback on a rewritten prefix, truncation or a growing unterminated record.
 
 Existing same-identity Claude／Codex primary-file changes reuse the previous exact scope's immutable source references and recollect only the changed primaries. Permanent fixtures cover Report／LocalClients parity, copied duplicates, multiple changed files, stale and mismatched scopes, sibling fallback, incomplete Codex reads, Claude same-key corrections and retained facts after truncation／deletion. Manifest fixtures cover sampled content changes with preserved mtime／size, immutable pre-ingestion baselines, late writes, missing／replaced files, WAL changes, retained-history drift and bounded-plan overflow. The actual C ABI regression also exercises a write after targeted ingestion and observes it only in the next capture.
 
@@ -553,7 +553,7 @@ Four old／new pairs ran in alternating orders, with three seconds before each p
 
 Per-arm medians are descriptive; paired deltas and ratios are calculated before taking their medians. Time covers native synchronization／queries, not a user-visible refresh deadline. This experiment reduced memory while increasing workload time; that result does not authorize additional disk use or computation as a general policy. CPU, RAM, write volume and disk allocation require joint acceptance. `/usr/bin/time -l` sampled the same whole processes, including the Python fixture driver. This is short synthetic evidence, not installed-app、current-corpus、first-paint、60-minute resource or Windows acceptance; raw evidence remains outside the public tree.
 
-The actual native sand tray renderer kept 144 frames at 24 fps in both Debug arms. One observation per arm showed footprint 45.7 → 31.6 MiB and `NSImage` count 1,328 → 290; PNG reader objects fell from 1,182 to 144. This isolated renderer path does not poll sources or quota providers. Screen capture permission was unavailable and the status item has no own-process window, so icon pixels／Settings interaction and the compositor are not visually verified. It is not a four-pair shipping-GUI or long-duration RAM acceptance result.
+The pre-rebrand native tray renderer (not the current meter) kept 144 frames at 24 fps in both Debug arms. One observation per arm showed footprint 45.7 → 31.6 MiB and `NSImage` count 1,328 → 290; PNG reader objects fell from 1,182 to 144. This isolated renderer path does not poll sources or quota providers. Screen capture permission was unavailable and the status item has no own-process window, so icon pixels／Settings interaction and the compositor are not visually verified. It is not a four-pair shipping-GUI or long-duration RAM acceptance result.
 
 Final workspace Rust tests passed 2,532 top-level cases plus one child-process check, with six ignored. Workspace Clippy passed with the existing 15 library／22 test-target FFI warnings. Fresh release Rust linkage、debug and default isolated-identifier bundled selftests、bundle signature verification and all 15 task-owned Rust formatting checks passed. Repository-wide `cargo fmt` still reports the same five unrelated files as the immutable baseline; those files are byte-identical and were not reformatted. Rust LSP was unavailable. Seven changed Swift files retained the baseline's 281 SwiftLint errors, with no added error rule/count; this is not a clean lint result. The knowledge checker passed 19 self-tests and repository validation.
 
@@ -597,12 +597,12 @@ Native AX children remained empty, with a sandbox-extension `Operation not permi
 
 ## Local build and UX acceptance
 
-> **⚠️ `make run` 與 bundle 讀的不是同一個 `UserDefaults` 網域。** `swift run --build-system native Syrtis`（`make run` 就是它）產出裸執行檔、沒有 `CFBundleIdentifier`，`UserDefaults.standard` 因此落在行程名網域 **`Syrtis`**；bundle 用 **`com.nyanako.tokenbar`**（背景見本文件上方 bundle identity 段落）。兩份偏好互不可見，且裸執行檔那一份會隨開發過程被寫入，內容與使用者實際設定無關。
+> **⚠️ `make run` 與 bundle 讀的不是同一個 `UserDefaults` 網域。** `swift run --build-system native TokenBar`（`make run` 就是它）產出裸執行檔、沒有 `CFBundleIdentifier`，`UserDefaults.standard` 因此落在行程名網域 **`TokenBar`**；bundle 用 **`com.nyanako.tokenbar`**（背景見本文件上方 bundle identity 段落）。兩份偏好互不可見，且裸執行檔那一份會隨開發過程被寫入，內容與使用者實際設定無關。
 >
-> 凡是驗收由偏好驅動的畫面——**usage attribution 宣告、Settings 持久化、狀態列項目狀態**——一律用 `make bundle` 產生的 `dist/Syrtis.app`，並在**出貨 identifier 下**跑，前後備份還原使用者的偏好：
+> 凡是驗收由偏好驅動的畫面——**usage attribution 宣告、Settings 持久化、狀態列項目狀態**——一律用 `make bundle` 產生的 `dist/TokenBar.app`，並在**出貨 identifier 下**跑，前後備份還原使用者的偏好：
 >
 > ```bash
-> # 驗收前：先退出 /Applications/Syrtis.app，兩者同網域不可並行
+> # 驗收前：先退出 /Applications/TokenBar.app，兩者同網域不可並行
 > BACKUP=$(mktemp ~/tokenbar-prefs-XXXXXX)
 > defaults export com.nyanako.tokenbar "$BACKUP" \
 >   && plutil -lint "$BACKUP" \
@@ -611,8 +611,8 @@ Native AX children remained empty, with a sandbox-extension `Operation not permi
 > # ……驗收……
 >
 > # 驗收後：先結束受測 app 並等它真的退出
-> osascript -e 'quit app "Syrtis"' 2>/dev/null || true
-> while pgrep -f 'dist/Syrtis.app' >/dev/null; do sleep 1; done
+> osascript -e 'quit app "TokenBar"' 2>/dev/null || true
+> while pgrep -f 'dist/TokenBar.app' >/dev/null; do sleep 1; done
 > # 備份不可用就停手：寧可留著髒偏好，也不要刪掉沒有備份的網域
 > plutil -lint "$BACKUP" \
 >   && defaults delete com.nyanako.tokenbar \
@@ -629,7 +629,7 @@ Native AX children remained empty, with a sandbox-extension `Operation not permi
 >
 > **不要改用一次性的 `BUNDLE_ID` 來迴避備份**，即使那看起來更乾淨。本文件上方已經對同一個旋鈕做過完整推理並得出相反結論：拋棄式 identifier 是**比較弱的 gate**，抓不到以出貨字串本身為條件的值。當場就有實例——`SnapshotStore.swift:364` 要求 bundle id **字面等於** `com.nyanako.tokenbar`，換了 identifier 就整個關掉 restart snapshot，那個面因此無法驗收。
 >
-> **identifier 只隔離偏好，隔離不了資料。** `crates/tb_core_ffi/src/agent_quota_history.rs:454`、`:518` 與 `agent_account_scope.rs:220` 都是 `dirs::data_dir()` 接上**寫死的** `com.nyanako.tokenbar`，不由 bundle id 推導。所以本機 UX 驗收無論用哪個 identifier，都會讀寫使用者正式的 quota-pace history 與 account-scope storage。`~/Library/Caches/SyrtisDashboardSnapshot` 同樣是固定路徑。**而且這不限於刻意驗額度的場合。** 非 demo 的 bundle 一啟動，`TrayAnimator.start()`（`TrayAnimator.swift:180`）就無條件進入額度輪詢，走生產路徑的 `enrich_snapshot`（`agent_usage.rs:1504`）把觀測寫進那份固定路徑的 store。所以**任何**非 demo 的本機 bundle 驗收都在寫使用者的正式歷史庫，連只看 Settings 或狀態列的也是。要嘛連那份 store 一起備份還原，要嘛改用 `--demo`。
+> **identifier 只隔離偏好，隔離不了資料。** `crates/tb_core_ffi/src/agent_quota_history.rs:454`、`:518` 與 `agent_account_scope.rs:220` 都是 `dirs::data_dir()` 接上**寫死的** `com.nyanako.tokenbar`，不由 bundle id 推導。所以本機 UX 驗收無論用哪個 identifier，都會讀寫使用者正式的 quota-pace history 與 account-scope storage。`~/Library/Caches/TokenBarDashboardSnapshot` 是獨立的顯示快取；遷移舊 `SyrtisDashboardSnapshot` 時不得覆蓋新目錄，也不得當成永久使用量。**而且這不限於刻意驗額度的場合。** 非 demo 的 bundle 一啟動，`TrayAnimator.start()`（`TrayAnimator.swift:180`）就無條件進入額度輪詢，走生產路徑的 `enrich_snapshot`（`agent_usage.rs:1504`）把觀測寫進那份固定路徑的 store。所以**任何**非 demo 的本機 bundle 驗收都在寫使用者的正式歷史庫，連只看 Settings 或狀態列的也是。要嘛連那份 store 一起備份還原，要嘛改用 `--demo`。
 
 > 這條規則來自一次實際的假回歸。Codex 時間窗歷史卡的每一列都顯示零 token 與零金額，並印出「額度變動了 N%，但這台機器上沒有記錄到」，而同一台機器上安裝的 bundle 顯示正常；當時 engine pin 剛推進過，於是看起來像那次推進造成的回歸。實際鏈條與 engine 無關：`tokenbar.usage.attribution.confirmed` 在兩個網域的內容不同，受測 client 在 bundle 網域有宣告、在行程名網域沒有，於是 `UsageAttribution.resolve` 回 `.unassigned`，`QuotaHistory.swift` 的 `spanTotals` 歸屬閘門把該 span 的每一則訊息都跳過，`spanTokens` 與 `spanCost` 皆為 0，`WindowEquivalence.aggregate` 因此回 `.unaccounted`。週期本身讀固定路徑的 `quota-pace-history-v3.json`，不受網域影響，所以列仍在——這正是它看起來像資料缺失而非組態差異的原因。
 
@@ -637,47 +637,47 @@ Native AX children remained empty, with a sandbox-extension `Operation not permi
 
 > **不要**讓裸執行檔改讀 `UserDefaults(suiteName: "com.nyanako.tokenbar")` 來迴避這件事：那會讓開發執行檔寫進使用者正式的偏好網域，摧毀 `SELFTEST_BUNDLE_ID` 建立的隔離。
 
-不需要 `.app` bundle 語意、且不依賴 `UserDefaults` 的人工 UI 檢查，優先從 repository root 執行 `swift run --build-system native Syrtis --open-popover`。需要 `make bundle` 產生的 `dist/Syrtis.app` 的有兩類：一是 icon、`Info.plist`、`LSUIElement`、Sparkle、autostart 或安裝路徑等 bundle-only 行為；二是**任何由偏好驅動的畫面**（usage attribution、Settings 持久化、狀態列項目狀態），且必須照上方網域警告的備份還原程序走。以 Argument Domain 注入初始偏好的 deterministic 檢查**不需要備份還原**，因為它們跑在裸執行檔上、只碰 `Syrtis` 網域，動不到使用者正式的偏好。但**不要以為它們因此就與既有網域無關**：Argument Domain 只覆寫命令列傳進去的鍵，其餘一律往下落到 application domain。例如 `SettingsWindowView.swift` 讀 `tokenbar.tabs.hidden`，而下方那組指令沒有注入它，於是開發過程累積在 `Syrtis` 網域的舊值會改變你看到的列。這類檢查的 deterministic 只在「該畫面的每一個輸入都被注入」時成立；做不到就先 `defaults delete Syrtis` 清掉再跑。
+不需要 `.app` bundle 語意、且不依賴 `UserDefaults` 的人工 UI 檢查，優先從 repository root 執行 `swift run --build-system native TokenBar --open-popover`。需要 `make bundle` 產生的 `dist/TokenBar.app` 的有兩類：一是 icon、`Info.plist`、`LSUIElement`、autostart 或安裝路徑等 bundle-only 行為；二是**任何由偏好驅動的畫面**（usage attribution、Settings 持久化、狀態列項目狀態），且必須照上方網域警告的備份還原程序走。以 Argument Domain 注入初始偏好的 deterministic 檢查**不需要備份還原**，因為它們跑在裸執行檔上、只碰 `TokenBar` 網域，動不到使用者正式的偏好。但**不要以為它們因此就與既有網域無關**：Argument Domain 只覆寫命令列傳進去的鍵，其餘一律往下落到 application domain。例如 `SettingsWindowView.swift` 讀 `tokenbar.tabs.hidden`，而下方那組指令沒有注入它，於是開發過程累積在 `TokenBar` 網域的舊值會改變你看到的列。這類檢查的 deterministic 只在「該畫面的每一個輸入都被注入」時成立；做不到就先 `defaults delete TokenBar` 清掉再跑。
 
-Provider quota pace 以 `swift run --build-system native Syrtis --demo --open-popover` 提供 deterministic 人工驗收面；snapshot badge 明示 `FIXTURE`，且 `DemoUsageDataSource` 不呼叫 live FFI、不讀寫 quota cache。Historical／Linear／Off 都要實際呈現；驗收時必須區分低 remaining 觸發的 quota 長條黃／紅健康色，與 deficit stage 觸發的 pace marker／footer 橘色。橘色只看 actual 有沒有越過 expected 線，不看是哪個 estimator 畫出那條線——Historical 與 Linear 的 deficit 同色，狀態文案仍必須分辨兩者。舊規則（只有 `available` 可上色）已廢止：`available` 由每次 refresh 重跑的 out-of-sample fit gate 決定，同一張卡會在 Historical 與 `learningHistory` 之間來回，把顏色綁在 basis 上會讓使用者看到預測「一下子就不見了」，而底層 deficit 其實一直存在。
+Provider quota pace 以 `swift run --build-system native TokenBar --demo --open-popover` 提供 deterministic 人工驗收面；snapshot badge 明示 `FIXTURE`，且 `DemoUsageDataSource` 不呼叫 live FFI、不讀寫 quota cache。Historical／Linear／Off 都要實際呈現；驗收時必須區分低 remaining 觸發的 quota 長條黃／紅健康色，與 deficit stage 觸發的 pace marker／footer 橘色。橘色只看 actual 有沒有越過 expected 線，不看是哪個 estimator 畫出那條線——Historical 與 Linear 的 deficit 同色，狀態文案仍必須分辨兩者。舊規則（只有 `available` 可上色）已廢止：`available` 由每次 refresh 重跑的 out-of-sample fit gate 決定，同一張卡會在 Historical 與 `learningHistory` 之間來回，把顏色綁在 basis 上會讓使用者看到預測「一下子就不見了」，而底層 deficit 其實一直存在。
 
 Menu bar 的「Font color」驗收涵蓋 Automatic／Custom 切換、正常／偏低／不足三個獨立色塊下方的 16 色面板與 HEX 輸入、深淺預覽、主項目與獨立用戶端數值未改變時立即換色，以及切回 Automatic 後恢復額度／系統字色。以獨立 UserDefaults suite 驗證舊單色設定保留為正常色、另外兩色的預設、三色保存後重讀、25%／10% 邊界與邊界上方的色階選擇、非額度文字／無額度使用正常色、無效儲存值只回退該檔位，以及恢復自動時保留自訂值；同時鎖定自動 gauge 的原始色值。這些 selftest 不取代實際互動。GUI 需確認面板位於自訂顏色列下方、沒有系統調色盤，連續切換三個色塊會更新同一面板的編輯檔位，分別換色不改動其他兩色，並驗證輸入 `#000000`、小寫與省略 `#` 的正規化，以及未完成／無效輸入不改動上一個有效顏色，並在輸入框失去焦點時清空。Argument Domain 注入可驗初始配色，不代表互動寫入或跨 process 持久化已驗證。
 
 Individual client items的deterministic Settings檢查以Argument Domain注入初始偏好；這只驗visual state與initial routing，不在同一process宣稱toggle persistence：
 
 ```bash
-swift run --build-system native Syrtis --demo --settings \
+swift run --build-system native TokenBar --demo --settings \
   -tokenbar.tray.clients.enabled claude,codex \
   -tokenbar.tray.clients.quotaSelections '{"claude":"auto","codex":"weekly.v1"}'
 
-swift run --build-system native Syrtis --demo --settings \
+swift run --build-system native TokenBar --demo --settings \
   -tokenbar.tray.clients.enabled claude,codex \
   -tokenbar.tray.clients.quotaSelections '{"claude":"auto","codex":"missing.v1"}'
 
-swift run --build-system native Syrtis --demo --settings \
+swift run --build-system native TokenBar --demo --settings \
   -tokenbar.tray.clients.enabled claude,codex \
   -tokenbar.tray.clients.quotaSelections '{"claude":"auto","codex":"weekly.v1"}' \
   -tokenbar.tabs.hidden codex
 ```
 
-> **本機 bundle 邊界：** `dist/Syrtis.app` 是暫時的驗收產物，不是第二份安裝。日常使用與正式更新的 source of truth 仍是 `/Applications/Syrtis.app`。
+> **本機 bundle 邊界：** `dist/TokenBar.app` 是暫時的驗收產物，不是第二份安裝。日常使用與正式更新的 source of truth 仍是 `/Applications/TokenBar.app`。
 >
-> `make selftest-bundled` 另外會在 `dist/selftest/Syrtis.app` 產生同名 bundle。它刻意與出貨同名同 identifier（見上方 gate 段落），所以**兩者不可混淆**：UX 驗收與下方清理程序談的一律是 `dist/Syrtis.app`。selftest 產物只被直接執行、在 app lifecycle 之前就結束，不會被 LaunchServices 註冊；`bundle.sh` 也會在 `dist/selftest/` 放一份 `.metadata_never_index`。不需要時整個目錄刪掉即可。
+> `make selftest-bundled` 另外會在 `dist/selftest/TokenBar.app` 產生同名 bundle。它刻意與出貨同名，本機預設使用獨立 identifier，CI 才使用出貨 identifier（見上方 gate 段落），所以**兩者不可混淆**：UX 驗收與下方清理程序談的一律是 `dist/TokenBar.app`。selftest 產物只被直接執行、在 app lifecycle 之前就結束，不會被 LaunchServices 註冊；`bundle.sh` 也會在 `dist/selftest/` 放一份 `.metadata_never_index`。不需要時整個目錄刪掉即可。
 
-[`scripts/bundle.sh`](../../scripts/bundle.sh) 會在組裝 app 前建立 `dist/.metadata_never_index`，避免 Spotlight 主動索引本機 bundle。但這個 marker 不會回溯刪除既有 Spotlight metadata；實際啟動 `dist/Syrtis.app` 也可能讓 LaunchServices 註冊它。因此本機 UX 驗收完成、且不再需要該 bundle 作為 release artifact 時，應撤銷這個特定 app 的註冊並刪除生成物，不要以重設整個 Launchpad database 作為第一步。
+[`scripts/bundle.sh`](../../scripts/bundle.sh) 會在組裝 app 前建立 `dist/.metadata_never_index`，避免 Spotlight 主動索引本機 bundle。但這個 marker 不會回溯刪除既有 Spotlight metadata；實際啟動 `dist/TokenBar.app` 也可能讓 LaunchServices 註冊它。因此本機 UX 驗收完成、且不再需要該 bundle 作為 release artifact 時，應撤銷這個特定 app 的註冊並刪除生成物，不要以重設整個 Launchpad database 作為第一步。
 
 | UX surface | Preferred path | Completion evidence |
 |---|---|---|
-| Popover、lens、keyboard、scroll、appearance | `swift run --build-system native Syrtis --open-popover`；但 lens 記憶與 appearance 的互動寫入是偏好驅動的，那部分依上方網域警告改用 bundle 加備份還原 | 實際操作與必要截圖；結束測試 process |
-| Individual client status items | `--demo --settings`配合兩個M2 Argument Domain keys驗initial visual state；本機資料、placement／right-click／跨螢幕則用同一`dist/Syrtis.app`（placement 記憶存在 app 自己的偏好網域，依上方網域警告備份還原，不要換 identifier——換了等於記憶歸零） | 預設只有主item；switch點擊後立即以`.mini`原生狀態更新，client shell可稍後於同一defaults reconciliation建立但不得阻塞control setter；Settings body重建不得同步呼叫`SMAppService.status`（本機量測單次約0.5～0.9秒），關閉／重開與連續toggle都須維持可互動；enable／disable／hide／restore保留selection與`tokenbar-client-<id>` placement；`antigravity-cli`在本機error-only provider狀態仍可配置；dashboard選定單一年份時，Settings仍以all-time graph保留所有live client item rows並可停用；client A→B沿用同一popover並各自恢復本次app session停留的lens；主item恢復自己的client-plus-lens route，不被individual item覆寫；主item right-click仍只改global source；1x／2x雙向移動圖示清晰；VoiceOver label不含raw card／error，explicit error fallback固定讀作last-known而非current quota；0與8 items的idle profile沒有per-client loop |
-| Icon、bundle identity、Sparkle、autostart | `make bundle` 後啟動 `dist/Syrtis.app` | 記錄 bundle-only 行為；完成後 unregister 並移除本機 bundle |
-| Homebrew、Sparkle stable update、正式安裝路徑 | `/Applications/Syrtis.app` | 不以 `dist/Syrtis.app` 代替 installed-app 驗收 |
+| Popover、lens、keyboard、scroll、appearance | `swift run --build-system native TokenBar --open-popover`；但 lens 記憶與 appearance 的互動寫入是偏好驅動的，那部分依上方網域警告改用 bundle 加備份還原 | 實際操作與必要截圖；結束測試 process |
+| Individual client status items | `--demo --settings`配合兩個M2 Argument Domain keys驗initial visual state；本機資料、placement／right-click／跨螢幕則用同一`dist/TokenBar.app`（placement 記憶存在 app 自己的偏好網域，依上方網域警告備份還原，不要換 identifier——換了等於記憶歸零） | 預設只有主item；switch點擊後立即以`.mini`原生狀態更新，client shell可稍後於同一defaults reconciliation建立但不得阻塞control setter；Settings body重建不得同步呼叫`SMAppService.status`（本機量測單次約0.5～0.9秒），關閉／重開與連續toggle都須維持可互動；enable／disable／hide／restore保留selection與`tokenbar-client-<id>` placement；`antigravity-cli`在本機error-only provider狀態仍可配置；dashboard選定單一年份時，Settings仍以all-time graph保留所有live client item rows並可停用；client A→B沿用同一popover並各自恢復本次app session停留的lens；主item恢復自己的client-plus-lens route，不被individual item覆寫；主item right-click仍只改global source；1x／2x雙向移動圖示清晰；VoiceOver label不含raw card／error，explicit error fallback固定讀作last-known而非current quota；0與8 items的idle profile沒有per-client loop |
+| Icon、bundle identity、autostart | `make bundle` 後啟動 `dist/TokenBar.app` | 記錄 bundle-only 行為；完成後 unregister 並移除本機 bundle |
+| GitHub Releases 手動更新、正式安裝路徑 | `/Applications/TokenBar.app` | 不以 `dist/TokenBar.app` 代替 installed-app 驗收 |
 
 從 repository root 清理已完成驗收的本機 bundle：
 
 ```bash
 ROOT="$(git rev-parse --show-toplevel)"
-LOCAL_APP="$ROOT/dist/Syrtis.app"
+LOCAL_APP="$ROOT/dist/TokenBar.app"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 test -e "$ROOT/dist/.metadata_never_index"
@@ -686,11 +686,11 @@ rm -rf -- "$LOCAL_APP"
 
 ```
 
-清理後，Spotlight 與 LaunchServices 查詢都不應再列出 repository 的 `dist/Syrtis.app`；正常情況只保留 `/Applications/Syrtis.app`：
+清理後，Spotlight 與 LaunchServices 查詢都不應再列出 repository 的 `dist/TokenBar.app`；正常情況只保留 `/Applications/TokenBar.app`：
 
 ```bash
-mdfind "kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == 'Syrtis.app'"
-"$LSREGISTER" -dump | grep -F 'Syrtis.app'
+mdfind "kMDItemContentType == 'com.apple.application-bundle' && kMDItemFSName == 'TokenBar.app'"
+"$LSREGISTER" -dump | grep -F 'TokenBar.app'
 ```
 
 若仍有 stale 結果，先等待 metadata service 收斂並重查；不要直接清空整台機器的 Spotlight index 或重設 Launchpad，因為那會波及其他 app 與使用者排列。
@@ -746,20 +746,20 @@ Mutation qualification is thirteen compile-preserving changes: four independent 
 
 ## Cross-port fixture cross-check
 
-Windows port（[Nanako0129/TokenBar-Windows](https://github.com/Nanako0129/TokenBar-Windows)）的 C# `Syrtis.Core` 是 `Sources/TokenBarCore` 的逐檔移植。Reviewed pin、每次 pin 推進對這個消費者的影響（`crates/tb_core_ffi`、`ctb.h`、parser 與快取）以及歷次推進的內容，都寫在 [`architecture.md` 的 Windows downstream consumer](architecture.md#windows-downstream-consumer)，這裡不重述。
+Windows port的 C# `Syrtis.Core` 是 `Sources/TokenBarCore` 的逐檔移植。Reviewed pin、每次 pin 推進對這個消費者的影響（`crates/tb_core_ffi`、`ctb.h`、parser 與快取）以及歷次推進的內容，都寫在 [`architecture.md` 的 Windows downstream consumer](architecture.md#windows-downstream-consumer)，這裡不重述。
 
 Windows 的 crosscheck oracle 釘在一個固定的 macOS commit（不是 `main`；值由 Windows repo 的 CI 設定擁有，Native 不重述），所以 Native 的 pin 推進不影響該 job；但 oracle 自身的落後因此加大，未來推進 Windows pin 時會一次掀出期間累積的漂移。same-pin 只證明 shared source 相同，不取代下述 cross-check 這道跨語言 gate；app-owned FFI、Swift 與 C# surfaces 仍可獨立漂移。單元測試的期望值由移植者撰寫，因此對「一致地誤讀 Swift 語意」的移植錯誤沒有偵測力；對拍（cross-check）以同一份 fixture JSON 餵 Swift 與 C# 兩邊、逐欄位 diff 輸出，才是移植忠實度的判準。
 
 | 項目 | 內容 |
 |---|---|
 | Swift harness | [`Sources/CrossCheckHarness/main.swift`](../../Sources/CrossCheckHarness/main.swift)，`TZ=Asia/Taipei swift run --build-system native crosscheck-harness <fixtures> <out> [usage-pace|format|provider-quota-pace-v3] -AppleLanguages "(en)"`；selector 省略時維持 legacy complete run，所有路徑使用 shipping 程式碼 |
-| 語系鎖定 | `Format` 的日期／相對時間與 `UsagePace.durationText` 自 i18n 後具語系相依（查表工具在 `Sources/TokenBarCore/Localization.swift`，harness 透過連結 TokenBarCore 取得）。`make build` 會把 `Sources/Syrtis/Resources/Localizations/*.lproj` 複製到 `.build/debug/`；裸 `swift run --build-system native Syrtis` 會在入口從 SwiftPM resource bundle 暫存同樣的目錄，harness 本身沒有該 target resource，沒有 `.lproj` 時解析為 `en`。對拍因此**必須**帶 `-AppleLanguages "(en)"`。harness 對此 **fail closed**：解析時只認 `-AppleLanguages <value>`（其餘 dash 開頭的 token 一律拒絕，避免吃掉 fixture 路徑後對錯誤目錄執行），並在 TZ guard 之後檢查 `preferredLocalizations` 必須為 `en`，否則 exit——寧可拒跑，也不要靜默產生對拍永遠對不上的在地化輸出。 |
+| 語系鎖定 | `Format` 的日期／相對時間與 `UsagePace.durationText` 自 i18n 後具語系相依（查表工具在 `Sources/TokenBarCore/Localization.swift`，harness 透過連結 TokenBarCore 取得）。`make build` 會把 `Sources/TokenBar/Resources/Localizations/*.lproj` 複製到 `.build/debug/`；裸 `swift run --build-system native TokenBar` 會在入口從 SwiftPM resource bundle 暫存同樣的目錄，harness 本身沒有該 target resource，沒有 `.lproj` 時解析為 `en`。對拍因此**必須**帶 `-AppleLanguages "(en)"`。harness 對此 **fail closed**：解析時只認 `-AppleLanguages <value>`（其餘 dash 開頭的 token 一律拒絕，避免吃掉 fixture 路徑後對錯誤目錄執行），並在 TZ guard 之後檢查 `preferredLocalizations` 必須為 `en`，否則 exit——寧可拒跑，也不要靜默產生對拍永遠對不上的在地化輸出。 |
 | 契約與 fixture | Windows repo 的 legacy `crosscheck/` 保留既有 116-case reference；provider v3 handoff 由 Mac-owned [`provider-quota-pace-v3.json`](../../Fixtures/CrossCheck/provider-quota-pace-v3.json) 提供，Rust production serializer 鎖定 payload，Swift／Windows 都必須用 production decoder，無自製 wire mapping |
 | 比對 | Windows repo 的 `crosscheck/diff.py`：字串逐 byte、數字 epsilon 1e-9、缺鍵視同 null |
 | 執行時機 | `Sources/TokenBarCore` 邏輯或 `Format` 語意變更後；Windows app-owned delta 或 reviewed engine pin advance 後 |
 | 不在對拍內：重複 label 的 qualification | 刻意由兩平台各自涵蓋，不進 Swift↔C# 對拍（[#302](https://github.com/Nanako0129/syrtis/issues/302)）。見下方說明 |
 
-**重複 label 的 window qualification 不在對拍範圍內，這是決定，不是缺口。** 同一張卡裡重複的 window label（例如兩列 `Codex Spark`）由 `AgentUsageSnapshot.uniqueCardWindows` 在卡片呈現層加上期間、reset 或序號區分（[`Sources/TokenBarCore/AgentUsage.swift`](../../Sources/TokenBarCore/AgentUsage.swift):639，分層邏輯在 `qualifyingRepeatedLabels`，:683）。harness 的 `lifecycleRows`（[`Sources/CrossCheckHarness/main.swift`](../../Sources/CrossCheckHarness/main.swift):292）只序列化原始 `agent.windows`，所以不論 Windows 是否做了同樣的分層，對拍都是綠的。共用契約是引擎 payload，qualification 疊在它上面、屬於各平台的卡片呈現，因此兩平台各自涵蓋同一個使用者看得到的性質：macOS 由 [`Sources/Syrtis/SelfTest.swift`](../../Sources/Syrtis/SelfTest.swift) 的斷言涵蓋——:4450 起「a repeated whitelisted label is qualified in the card view」、:5211 起「repeated window label is qualified by duration, a unique one is left alone」與同組的 identity／legacy-label migration 斷言、:5306「windows whose lengths render identically still get unique names」；Windows 由它自己 repo 的 `AgentUsageQualifierTests` 涵蓋。要把 qualification 改成共用契約，就得同時移植分層、把 qualified label 加進 harness 輸出並推進 Windows pin，缺一邊都會單邊變紅。
+**重複 label 的 window qualification 不在對拍範圍內，這是決定，不是缺口。** 同一張卡裡重複的 window label（例如兩列 `Codex Spark`）由 `AgentUsageSnapshot.uniqueCardWindows` 在卡片呈現層加上期間、reset 或序號區分（[`Sources/TokenBarCore/AgentUsage.swift`](../../Sources/TokenBarCore/AgentUsage.swift):639，分層邏輯在 `qualifyingRepeatedLabels`，:683）。harness 的 `lifecycleRows`（[`Sources/CrossCheckHarness/main.swift`](../../Sources/CrossCheckHarness/main.swift):292）只序列化原始 `agent.windows`，所以不論 Windows 是否做了同樣的分層，對拍都是綠的。共用契約是引擎 payload，qualification 疊在它上面、屬於各平台的卡片呈現，因此兩平台各自涵蓋同一個使用者看得到的性質：macOS 由 [`Sources/TokenBar/SelfTest.swift`](../../Sources/TokenBar/SelfTest.swift) 的斷言涵蓋——:4450 起「a repeated whitelisted label is qualified in the card view」、:5211 起「repeated window label is qualified by duration, a unique one is left alone」與同組的 identity／legacy-label migration 斷言、:5306「windows whose lengths render identically still get unique names」；Windows 由它自己 repo 的 `AgentUsageQualifierTests` 涵蓋。要把 qualification 改成共用契約，就得同時移植分層、把 qualified label 加進 harness 輸出並推進 Windows pin，缺一邊都會單邊變紅。
 
 > 首輪實績（2026-07-16）：首跑 115 案例抓到 4 條 printf 捨入 seam 的真實漂移——C# 側以 `Math.Round` 預捨入模擬 `%.nf` 會把非 midpoint 的近半值重新量化；printf 對二進位真值做正確捨入。教訓：**模擬 printf 的中介捨入層一律可疑**。修正與後續 comparator 強化（整數精確比對、bool 嚴格比對、Int64 邊界案例——fixture 現為 116 案）都記錄在 Windows repo。
 
@@ -783,11 +783,11 @@ git diff --check origin/main...HEAD
 
 These checks cover frontmatter, relative links, canonical reachability, migration-ledger counts and enums, privacy scans, and repository whitespace. Do not claim runtime PASS for a docs-only change.
 
-The owned-engine checks run without a separate engine checkout. Repository-diff checks answer "cannot ask" rather than fail when history is missing; `ci.yml` fetches this repository's history before its knowledge step, while Pages may skip those history-dependent questions.
+The owned-engine checks run without a separate engine checkout. Repository-diff checks answer "cannot ask" rather than fail when history is missing; `ci.yml` fetches this repository's history before its knowledge step.
 
 | Check | Rule |
 |---|---|
-| Historical provenance | Known inherited ledger references remain checkable against `crates/syrtis_core/UPSTREAM.md`; external commit citations are not current engine pins |
+| Historical provenance | Known inherited ledger references remain checkable against `crates/tokenbar_core/UPSTREAM.md`; external commit citations are not current engine pins |
 | `last_verified` moves | A document whose body or `sources` changed since the merge base with `origin/main` must change `last_verified`, unless the old date is already on or after the merge base's commit date, less one day for timezones |
 
 The engine is ordinary source, so checks do not fetch or inspect a submodule, require a reviewed pin, or demand separate engine publication. `check_engine_history` verifies inherited ledger availability and revision-label agreement; external SHA citations remain historical references. Cargo metadata and the actual native build verify dependency ownership instead of source-text snapshots. Frontmatter, relative links, privacy, migration-ledger structure, and `last_verified` checks still apply.

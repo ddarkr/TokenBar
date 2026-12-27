@@ -73,7 +73,7 @@ public enum ClientRegistry {
         "reasonix": ("Reasonix", "#808000"),
         // Upstream #14b8a6 is goose's.
         "kimchi": ("Kimchi", "#7f1d1d"),
-        // Upstream labels it "Senpi (OmO Native)"; Syrtis names the client
+        // Upstream labels it "Senpi (OmO Native)"; TokenBar names the client
         // only, since the engine reads the base client and not OmO's children.
         "senpi": ("Senpi", "#2f6f63"),
         // Upstream #e11d48 is gjc's; fuchsia sits near the logo's pink-violet.
@@ -332,9 +332,9 @@ public enum ClientRegistry {
     /// and the tab lands at the end — the user's saved arrangement quietly
     /// rearranges itself on upgrade.
     ///
-    /// Deliberately NOT folded inside `orderedClients`: four of its callers
+    /// Deliberately NOT folded inside `orderedClients`: some callers
     /// order MEMBER ids rather than tab ids (the limits card's rows, the
-    /// Settings list, the tray, the Discord client list), and there both
+    /// Settings list and tray), and there both
     /// Antigravity members must keep distinct positions. Folding there would
     /// collapse them onto one index and leave their relative order to a
     /// tie-break.
@@ -355,8 +355,8 @@ public enum ClientRegistry {
     ///
     /// Takes the saved ids as stored. Callers ordering TAB ids want
     /// `tabOrder(_:)` folded in first, which `displayClients` does; callers
-    /// ordering MEMBER ids — the limits card's rows, the Settings list, the
-    /// tray, the Discord client list — must not, because each member holds its
+    /// ordering MEMBER ids — the limits card's rows, the Settings list and
+    /// the tray — must not, because each member holds its
     /// own saved position there.
     public static func orderedClients(_ ids: [String], orderRaw: String) -> [String] {
         orderedClients(ids, order: parseIdList(orderRaw))

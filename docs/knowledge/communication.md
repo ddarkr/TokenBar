@@ -4,7 +4,7 @@ id: kb-communication
 kind: canonical
 scope: repository
 read_when: writing GitHub issues, PRs, review replies, release notes, or bilingual product copy
-last_verified: 2026-07-14
+last_verified: 2026-12-27
 sources: ["README.md", "AGENTS.md", "public GitHub contribution history", "canonical release and workflow documents"]
 ---
 
@@ -12,7 +12,7 @@ sources: ["README.md", "AGENTS.md", "public GitHub contribution history", "canon
 
 ## 文件目的
 
-這份文件整理 Syrtis 對外協作的語言、排版、credit 與 review 回覆規則。它服務 GitHub、release notes、landing copy 與繁中說明；技術事實仍以程式碼、workflow 與 canonical knowledge 為準。
+這份文件整理 TokenBar 對外協作的語言、排版、credit 與 review 回覆規則。它服務 GitHub、release notes 與繁中說明；技術事實仍以程式碼、workflow 與 canonical knowledge 為準。
 
 ## 目錄
 
@@ -34,7 +34,6 @@ sources: ["README.md", "AGENTS.md", "public GitHub contribution history", "canon
 | GitHub review reply | English | Direct technical disposition; no social affirmation to AI reviewers |
 | Release notes | English | User-visible impact, accurate scope, and contribution credit |
 | Repository knowledge | Traditional Chinese with code identifiers preserved | Human-readable synthesis with stable links |
-| Landing site | English plus `zh-tw` | Original product copy with aligned structure and metadata |
 
 ## GitHub prose
 
@@ -61,7 +60,7 @@ Every named contributor or reporter in a public reply or release note must use t
 
 ## Release-note accuracy
 
-The release workflow may generate separate text and Markdown forms, and the output can drift between local preview and CI. After every release, compare the GitHub Release body, Sparkle appcast description, and legacy update notes against the actual diff.
+GitHub generates release notes from the repository history. Compare the published GitHub Release body with the actual diff, including the version range, contributor credit and links.
 
 > **準確性規則：** 不要重複宣稱上一版已完成的修正，也不要把 Agents report、quota provider、pricing、UI 或 release infrastructure 混寫成另一種功能。
 
