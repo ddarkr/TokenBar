@@ -1118,6 +1118,37 @@ struct SettingsPanel: View {
             }
             hint("TokenBar started as a fork of tokcat by handlecusion. Log parsing and pricing come from tokscale by Junho Yeo, the menu bar design draws on CodexBar by Peter Steinberger, and the running cat comes from RunCat by Takuto Nakamura. MIT licensed.")
         }
+        if let updates = AppUpdates.shared {
+            UpdateSettings(updates: updates)
+        }
+    }
+
+    private struct UpdateSettings: View {
+        @ObservedObject var updates: AppUpdates
+
+        var body: some View {
+            Section("Software Updates".localized) {
+                Toggle("Automatically check for updates".localized, isOn: $updates.automaticallyChecksForUpdates)
+                Toggle("Automatically download and install updates".localized, isOn: $updates.automaticallyDownloadsUpdates)
+                    .disabled(!updates.automaticallyChecksForUpdates)
+                LabeledContent("Last checked".localized) {
+                    if let date = updates.lastUpdateCheckDate {
+                        Text(date, format: .dateTime.year().month().day().hour().minute())
+                    } else {
+                        Text("Never".localized)
+                    }
+                }
+                HStack {
+                    if updates.updateAvailable {
+                        Text("Update Available".localized)
+                    }
+                    Spacer(minLength: 16)
+                    Button("Check for Updates…".localized) { updates.checkForUpdates() }
+                        .disabled(!updates.canCheckForUpdates)
+                }
+            }
+            .toggleStyle(.switch)
+        }
     }
 
     private var isAnimatedStyle: Bool {

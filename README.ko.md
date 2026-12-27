@@ -41,7 +41,9 @@ TokenBar는 **Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Gemini CLI**
 
 ## 설치 및 업데이트
 
-**DMG로 설치:** 이 저장소의 GitHub Releases에 TokenBar 디스크 이미지가 올라와 있다면 내려받아 여세요. `TokenBar.app`을 응용 프로그램 폴더로 드래그하면 됩니다.
+**처음 설치할 때:** 이 저장소의 GitHub Releases에 DMG가 올라오면 내려받으세요. 실행 중인 구버전을 종료한 뒤 DMG를 열고 `TokenBar.app`을 응용 프로그램 폴더로 드래그하세요. Sparkle을 지원하지 않는 구버전도 한 번은 직접 업데이트해야 합니다. 임시 서명(ad-hoc) 버전은 Apple 공증을 받지 않아 Gatekeeper가 처음 실행을 차단할 수 있습니다. 다운로드 출처를 신뢰할 수 있을 때만 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**를 선택하세요.
+
+**업데이트:** 기본적으로 Sparkle이 매일 GitHub Releases에서 새 정식 버전을 확인하고 내려받아 TokenBar를 종료할 때 설치합니다. **설정 → 정보**에서 자동 설치나 자동 확인을 끄거나 바로 업데이트를 확인할 수 있습니다. 기존 설정과 Mac에 저장된 사용 기록은 그대로 유지됩니다.
 
 **소스에서 직접 빌드:** Xcode 27과 Rust를 설치한 뒤 저장소 최상위 디렉터리에서 다음 명령을 실행하세요.
 
@@ -49,7 +51,7 @@ TokenBar는 **Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Gemini CLI**
 make bundle
 ```
 
-빌드가 끝나면 `dist/TokenBar.app`을 응용 프로그램 폴더에 복사하세요. 업데이트는 수동으로 설치합니다. 새 버전을 설치하기 전에 실행 중인 앱을 종료하세요. 기존 설정과 Mac에 저장된 사용 기록은 그대로 유지됩니다.
+TokenBar를 종료한 뒤 `dist/TokenBar.app`을 응용 프로그램 폴더에 복사하세요. [업데이트 피드와 공개 키](docs/knowledge/release.md#sparkle-setup)를 지정하지 않고 빌드한 앱은 직접 업데이트해야 합니다.
 
 ## 데이터 저장 및 네트워크 사용
 

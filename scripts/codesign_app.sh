@@ -1,20 +1,32 @@
 #!/bin/bash
-# Sign TokenBar.app with Developer ID, hardened runtime and a secure timestamp.
+#   scripts/codesign_app.sh <TokenBar.app> <identity|-> [keychain]
 #
-#   scripts/codesign_app.sh <TokenBar.app> <identity> [keychain]
-#
-# No entitlements are passed: the app needs none (Keychain reads go through a
-# child /usr/bin/security process, the Rust core is statically linked, nothing
-# is loaded at runtime). Adding one is a maintainer decision, and
-# verify_signed_app.sh fails a release whose main executable carries any.
+# Only an explicit '-' opts into ad-hoc signing. Never inherit entitlements
+# from the build artifact, including nested Sparkle code.
 set -euo pipefail
 
 APP="$1"
-IDENTITY="$2"
+IDENTITY="${2:?provide a signing identity or - for ad-hoc signing}"
 KEYCHAIN="${3:-}"
 
-SIGN=(codesign --force --options runtime --timestamp --sign "$IDENTITY")
-[ -n "$KEYCHAIN" ] && SIGN+=(--keychain "$KEYCHAIN")
+SIGN=(codesign --force --sign "$IDENTITY")
+if [ "$IDENTITY" != - ]; then
+  SIGN+=(--options runtime --timestamp)
+  [ -n "$KEYCHAIN" ] && SIGN+=(--keychain "$KEYCHAIN")
+fi
+
+# Sign inside out, not with --deep.
+FRAMEWORK="$APP/Contents/Frameworks/Sparkle.framework"
+SPARKLE="$FRAMEWORK/Versions/B"
+for path in "$FRAMEWORK/XPCServices" "$SPARKLE/XPCServices"; do
+  if [[ -e "$path" || -L "$path" ]]; then
+    echo "error: unexpected Sparkle XPC services: $path" >&2
+    exit 1
+  fi
+done
+"${SIGN[@]}" "$SPARKLE/Autoupdate"
+"${SIGN[@]}" "$SPARKLE/Updater.app"
+"${SIGN[@]}" "$FRAMEWORK"
 
 "${SIGN[@]}" "$APP"
 codesign --verify --deep --strict "$APP"

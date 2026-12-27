@@ -254,6 +254,13 @@
 "Auto" = "自动";
 "Fit the height to the screen automatically" = "自动适应屏幕高度";
 "Version" = "版本";
+"Software Updates" = "软件更新";
+"Automatically check for updates" = "自动检查更新";
+"Automatically download and install updates" = "自动下载并安装更新";
+"Last checked" = "上次检查时间";
+"Never" = "从未检查";
+"Check for Updates…" = "检查更新…";
+"Update Available" = "有可用更新";
 "Live preview — settings apply immediately." = "实时预览，设置立即生效。";
 "Takes effect the next time TokenBar starts." = "下次启动 TokenBar 时生效。";
 "Restart TokenBar?" = "重启 TokenBar？";

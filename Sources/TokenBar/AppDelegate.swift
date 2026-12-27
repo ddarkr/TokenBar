@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Repoint a Dock tile still pinned to the old bundle file name.
         DockPinRepair.runIfNeeded()
 
+        AppUpdates.startIfConfigured()
         localScheduler.fullVerificationInterval = Double(refreshIntervalMin) * 60
         SettingsWindowController.shared.configure(scheduler: localScheduler, source: usageSource)
         let controller = StatusItemController(scheduler: localScheduler, source: usageSource)

@@ -41,7 +41,9 @@ TokenBar 读取 **Claude Code**、**Codex**、**Cursor**、**OpenCode**、**Gemi
 
 ## 安装与更新
 
-**安装 DMG：** 如果本仓库的 GitHub Releases 提供 TokenBar 磁盘映像，下载并打开后，将 `TokenBar.app` 拖入“应用程序”文件夹。
+**首次安装：** 如果本仓库的 GitHub Releases 提供 DMG，请下载并退出正在运行的旧版。打开 DMG，将 `TokenBar.app` 拖入“应用程序”文件夹。不支持 Sparkle 的旧版也需要先手动升级一次。临时签名（ad-hoc）版本未经 Apple 公证，Gatekeeper 可能会阻止首次启动。只有在确认下载来源可信时，才可前往**系统设置 → 隐私与安全性 → 仍要打开**。
+
+**更新：** 默认情况下，Sparkle 每天从 GitHub Releases 检查并下载新的稳定版，在你退出 TokenBar 时安装。你可以在**设置 → 关于**中关闭自动安装或自动检查，也可以立即检查更新。原有设置和本地用量记录会保留。
 
 **从源码构建：** 安装 Xcode 27 和 Rust，在仓库根目录运行：
 
@@ -49,7 +51,7 @@ TokenBar 读取 **Claude Code**、**Codex**、**Cursor**、**OpenCode**、**Gemi
 make bundle
 ```
 
-将 `dist/TokenBar.app` 复制到“应用程序”文件夹。更新需手动安装。安装前请退出旧版，原有设置和本地用量记录会保留。
+退出 TokenBar，将 `dist/TokenBar.app` 复制到“应用程序”文件夹。构建时未配置[更新源和公钥](docs/knowledge/release.md#sparkle-setup)的版本需要手动更新。
 
 ## 数据与网络访问
 
