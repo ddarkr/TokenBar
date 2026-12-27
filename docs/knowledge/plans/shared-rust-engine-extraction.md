@@ -4,7 +4,7 @@ id: kb-plan-shared-rust-engine-extraction
 kind: plan
 scope: cross-project
 read_when: reviewing the completed shared-engine extraction or its historical rollback evidence
-last_verified: 2026-10-08
+last_verified: 2026-12-27
 sources: ["public tokscale-core PR #1", "public TokenBar PR #114", "public TokenBar-Windows PR #12", "vendor/README.md", "docs/knowledge/vendor-tokscale.md"]
 ---
 
@@ -12,7 +12,7 @@ sources: ["public tokscale-core PR #1", "public TokenBar PR #114", "public Token
 
 > **Historical completion record：** CORE-R0 through CORE-X1D completed on
 > 2026-07-29. Current engine work follows
-> [`vendor-tokscale.md`](../vendor-tokscale.md) and belongs to `crates/syrtis_core`.
+> [`vendor-tokscale.md`](../vendor-tokscale.md) and belongs to `crates/tokenbar_core`.
 > This plan preserves the former extraction decisions, gates, and rollback
 > evidence; it does not require a current submodule or separate engine release.
 

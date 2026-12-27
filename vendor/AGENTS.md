@@ -1,6 +1,6 @@
 # Historical vendor routing
 
-The Rust engine is ordinary Syrtis-owned source at `crates/syrtis_core`, not a
+The Rust engine is ordinary TokenBar-owned source at `crates/tokenbar_core`, not a
 Git submodule. Read [`docs/knowledge/README.md`](../docs/knowledge/README.md),
 [`architecture.md`](../docs/knowledge/architecture.md), and
 [`vendor-tokscale.md`](../docs/knowledge/vendor-tokscale.md) before engine or

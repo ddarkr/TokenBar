@@ -1,7 +1,7 @@
 #!/bin/bash
-# Notarize a signed Syrtis.app or installer DMG and staple the ticket to it.
+# Notarize a signed TokenBar.app or installer DMG and staple the ticket to it.
 #
-#   scripts/notarize_app.sh <Syrtis.app | Syrtis.dmg>
+#   scripts/notarize_app.sh <TokenBar.app | TokenBar.dmg>
 #
 # Credentials, one of:
 #   NOTARY_PROFILE                               a notarytool keychain profile (local)

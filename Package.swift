@@ -2,15 +2,12 @@
 import PackageDescription
 
 // The Rust staticlib must be built first: `cargo build --release` (or `make`).
-// `swift build` must run from the repo root so the relative -L path resolves.
+// Run `swift build` from the repo root so the archive path resolves.
 let package = Package(
-    name: "Syrtis",
+    name: "TokenBar",
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "crosscheck-harness", targets: ["CrossCheckHarness"]),
-    ],
-    dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0"),
     ],
     targets: [
         .target(name: "CTB", path: "Sources/CTB"),
@@ -20,12 +17,9 @@ let package = Package(
             path: "Sources/TokenBarCore"
         ),
         .executableTarget(
-            name: "Syrtis",
-            dependencies: [
-                "TokenBarCore",
-                .product(name: "Sparkle", package: "Sparkle"),
-            ],
-            path: "Sources/Syrtis",
+            name: "TokenBar",
+            dependencies: ["TokenBarCore"],
+            path: "Sources/TokenBar",
             resources: [
                 .copy("Resources/agent-icons"),
                 .copy("Resources/brandmark.pdf"),
@@ -33,14 +27,14 @@ let package = Package(
                 .copy("Resources/anim-cat2-light"),
                 .copy("Resources/anim-parrot"),
                 .copy("Resources/anim-parrot-light"),
-                .copy("Resources/anim-sand0"),
-                .copy("Resources/anim-sand0-light"),
-                .copy("Resources/anim-sand1"),
-                .copy("Resources/anim-sand1-light"),
-                .copy("Resources/anim-sand2"),
-                .copy("Resources/anim-sand2-light"),
-                .copy("Resources/anim-sand3"),
-                .copy("Resources/anim-sand3-light"),
+                .copy("Resources/anim-meter0"),
+                .copy("Resources/anim-meter0-light"),
+                .copy("Resources/anim-meter1"),
+                .copy("Resources/anim-meter1-light"),
+                .copy("Resources/anim-meter2"),
+                .copy("Resources/anim-meter2-light"),
+                .copy("Resources/anim-meter3"),
+                .copy("Resources/anim-meter3-light"),
                 .copy("Resources/third-party"),
                 // Keep the .lproj directories at the package resource-bundle
                 // root so direct `swift run` can stage them beside the
@@ -53,7 +47,7 @@ let package = Package(
         ),
         // Swift↔C# fixture cross-check harness. Depends on TokenBarCore (which
         // links the Rust staticlib), so it needs the same rustLinkerSettings.
-        // Format.swift is symlinked in from Sources/Syrtis so the harness
+        // Format.swift is symlinked in from Sources/TokenBar so the harness
         // compiles the exact shipping formatter source, not a reimplementation.
         .executableTarget(
             name: "CrossCheckHarness",
@@ -64,19 +58,11 @@ let package = Package(
     ]
 )
 
-// The Rust staticlib must already exist (cargo build --release) and the link
-// must run from the repo root for the relative -L path to resolve.
 var rustLinkerSettings: [LinkerSetting] {
     [
-        // The archive is named as an explicit linker input, NOT -l: since the
-        // crate also builds a cdylib for the Windows port's P/Invoke, both
-        // libtb_core_ffi.a and .dylib sit in target/release, and Darwin's
-        // -l lookup prefers the dylib — which would silently turn the app's
-        // Rust linkage dynamic with a build-tree absolute path (Codex review
-        // finding, verified with otool -L).
+        // Darwin's -l lookup prefers the adjacent cdylib. Link the archive
+        // explicitly so the app has no runtime dependency on the build tree.
         .unsafeFlags(["-Xlinker", "target/release/libtb_core_ffi.a"]),
-        // Sparkle.framework rides in Contents/Frameworks inside the .app.
-        .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
         .linkedFramework("Security"),
         .linkedFramework("SystemConfiguration"),
         .linkedFramework("CoreFoundation"),

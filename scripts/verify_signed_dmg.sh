@@ -1,10 +1,10 @@
 #!/bin/bash
 # Assert that an installer DMG is what a release must ship: signed by the
 # expected Developer ID team, notarized with the ticket stapled, accepted by
-# Gatekeeper for opening, and holding a Syrtis.app that itself passes
+# Gatekeeper for opening, and holding a TokenBar.app that itself passes
 # verify_signed_app.sh.
 #
-#   scripts/verify_signed_dmg.sh <Syrtis.dmg> <team-id>
+#   scripts/verify_signed_dmg.sh <TokenBar.dmg> <team-id>
 set -euo pipefail
 
 DMG="$1"
@@ -23,13 +23,13 @@ grep -qx 'source=Notarized Developer ID' <<<"$GATEKEEPER" || fail "Gatekeeper do
 MNT=$(mktemp -d)
 trap 'hdiutil detach "$MNT" -quiet 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true' EXIT
 hdiutil attach "$DMG" -nobrowse -readonly -noverify -mountpoint "$MNT" -quiet
-# Exactly what make_dmg.sh stages, with the layout byte-identical to the
-# committed assets: anything else added before signing fails here.
-ENTRIES=$(ls -A1 "$MNT" | LC_ALL=C sort | tr '\n' ' ')
-[ "$ENTRIES" = ".DS_Store .background.tiff Applications Syrtis.app " ] || fail "unexpected DMG contents: $ENTRIES"
-ASSETS="$(cd "$(dirname "$0")/../assets/dmg" && pwd)"
-cmp -s "$MNT/.DS_Store" "$ASSETS/DS_Store" || fail ".DS_Store differs from assets/dmg/DS_Store"
-cmp -s "$MNT/.background.tiff" "$ASSETS/background.tiff" || fail ".background.tiff differs from assets/dmg/background.tiff"
+[ "$(diskutil info -plist "$MNT" | plutil -extract VolumeName raw -)" = TokenBar ] || fail "unexpected DMG volume name"
+ENTRIES=$(ls -A1 "$MNT" | LC_ALL=C sort)
+[ "$ENTRIES" = $'.VolumeIcon.icns\nApplications\nTokenBar.app' ] || fail "unexpected DMG contents: $ENTRIES"
+[ -d "$MNT/TokenBar.app" ] && [ ! -L "$MNT/TokenBar.app" ] || fail "expected a TokenBar.app directory"
+[ -f "$MNT/.VolumeIcon.icns" ] && [ ! -L "$MNT/.VolumeIcon.icns" ] || fail "expected a volume icon file"
+cmp -s "$MNT/.VolumeIcon.icns" "$MNT/TokenBar.app/Contents/Resources/icon.icns" || fail "volume icon differs from TokenBar.app"
+[ "$(xcrun GetFileInfo -aC "$MNT")" = 1 ] || fail "custom volume icon flag missing"
 [ "$(readlink "$MNT/Applications" 2>/dev/null)" = /Applications ] || fail "DMG has no Applications link to /Applications"
-"$(dirname "$0")/verify_signed_app.sh" "$MNT/Syrtis.app" "$TEAM"
+"$(dirname "$0")/verify_signed_app.sh" "$MNT/TokenBar.app" "$TEAM"
 echo "verified: $DMG"

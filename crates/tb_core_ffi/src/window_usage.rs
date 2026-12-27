@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
-use syrtis_core::{LocalUsageQuery, LocalUsageSnapshot, UnifiedMessage};
+use tokenbar_core::{LocalUsageQuery, LocalUsageSnapshot, UnifiedMessage};
 
 /// `None` is the primary account. An extra Claude account is keyed by its
 /// `CLAUDE_CONFIG_DIR`, the same string its card and its quota curve are keyed
@@ -113,7 +113,7 @@ fn primary_exclusions() -> Vec<PathBuf> {
 /// account registered under another spelling of its folder (a symlink, a
 /// different case on a case-insensitive volume) is not recognised and stays
 /// counted twice, as before, rather than hidden. Windows does the same
-/// (Syrtis-Windows #203).
+/// (Windows issue #203).
 fn nested_exclusions(dir: &str, own: &[PathBuf]) -> Vec<PathBuf> {
     let owner = Path::new(dir);
     let nested = |path: &Path| path != owner && path.starts_with(owner);
@@ -195,7 +195,7 @@ const NO_REGISTERED_ROOTS: &str =
 fn account_options(
     context: &crate::LocalSourceContext,
     account: &Account,
-) -> Result<syrtis_core::ReportOptions, String> {
+) -> Result<tokenbar_core::ReportOptions, String> {
     Ok(match account {
         None => {
             let mut options = context.report_options(None, None);
@@ -214,7 +214,7 @@ fn account_options(
                 return Err(NO_REGISTERED_ROOTS.to_string());
             }
             let excluded = nested_exclusions(dir, &roots);
-            let mut scanner_settings = syrtis_core::scanner::ScannerSettings {
+            let mut scanner_settings = tokenbar_core::scanner::ScannerSettings {
                 extra_scan_paths: BTreeMap::from([(CLAUDE.to_string(), roots)]),
                 ..Default::default()
             };
@@ -223,7 +223,7 @@ fn account_options(
                     .excluded_scan_paths
                     .insert(CLAUDE.to_string(), excluded);
             }
-            syrtis_core::ReportOptions {
+            tokenbar_core::ReportOptions {
                 home_dir: Some(dir.clone()),
                 use_env_roots: false,
                 // Exactly the Claude client. Rooted at `dir`, the engine also
@@ -245,9 +245,9 @@ fn account_options(
 pub(crate) fn account_parse_options(
     context: &crate::LocalSourceContext,
     account: &Account,
-) -> Result<syrtis_core::LocalParseOptions, String> {
+) -> Result<tokenbar_core::LocalParseOptions, String> {
     let report = account_options(context, account)?;
-    Ok(syrtis_core::LocalParseOptions {
+    Ok(tokenbar_core::LocalParseOptions {
         home_dir: report.home_dir,
         use_env_roots: report.use_env_roots,
         clients: report.clients,
@@ -270,7 +270,7 @@ static LEASES: LazyLock<Mutex<VecDeque<LeaseEntry>>> =
 struct Lease {
     account: Account,
     snapshot: LocalUsageSnapshot,
-    pricing: Option<Arc<syrtis_core::pricing::PricingService>>,
+    pricing: Option<Arc<tokenbar_core::pricing::PricingService>>,
     root_generation: u64,
     lease_id: u64,
     price_generation: u64,
@@ -883,7 +883,7 @@ fn account_client_passes(account: &Account, row: &UnifiedMessage) -> bool {
 fn capture(context: &crate::LocalSourceContext, account: &Account) -> Result<Lease, String> {
     let root_generation = crate::root_generation();
     let options = account_parse_options(context, account)?;
-    let resolved = syrtis_core::ResolvedLocalSourceContext::capture(
+    let resolved = tokenbar_core::ResolvedLocalSourceContext::capture(
         account
             .as_ref()
             .map(PathBuf::from)
@@ -894,28 +894,28 @@ fn capture(context: &crate::LocalSourceContext, account: &Account) -> Result<Lea
     .map_err(|error| error.to_string())?;
     #[cfg(test)]
     SCAN_COUNT.fetch_add(1, Ordering::Relaxed);
-    let snapshot = syrtis_core::synchronize_local_usage(
+    let snapshot = tokenbar_core::synchronize_local_usage(
         &resolved,
         options,
-        syrtis_core::LocalUsageSelection::LocalClients,
+        tokenbar_core::LocalUsageSelection::LocalClients,
     )?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("build runtime: {error}"))?;
-    let pricing = runtime.block_on(syrtis_core::capture_local_usage_pricing(&resolved));
+    let pricing = runtime.block_on(tokenbar_core::capture_local_usage_pricing(&resolved));
     build_lease(account, snapshot, pricing, root_generation, None)
 }
 
 fn build_lease(
     account: &Account,
     snapshot: LocalUsageSnapshot,
-    pricing: Option<Arc<syrtis_core::pricing::PricingService>>,
+    pricing: Option<Arc<tokenbar_core::pricing::PricingService>>,
     root_generation: u64,
     price_generation: Option<u64>,
 ) -> Result<Lease, String> {
     let mut undated_count = 0u32;
-    syrtis_core::visit_local_usage_snapshot(
+    tokenbar_core::visit_local_usage_snapshot(
         &snapshot,
         LocalUsageQuery {
             until_ms: Some(1),
@@ -968,7 +968,7 @@ fn build_lease(
 pub(crate) fn register_for_scheduler(
     account: &Account,
     snapshot: LocalUsageSnapshot,
-    pricing: Option<Arc<syrtis_core::pricing::PricingService>>,
+    pricing: Option<Arc<tokenbar_core::pricing::PricingService>>,
     root_generation: u64,
     price_generation: u64,
 ) -> Result<String, String> {
@@ -1223,7 +1223,7 @@ fn fold(request: &Request, lease: &Lease, token: String) -> Result<Batch, String
                 .collect()
         })
         .unwrap_or_default();
-    syrtis_core::visit_priced_local_usage_snapshot(
+    tokenbar_core::visit_priced_local_usage_snapshot(
         &lease.snapshot,
         lease.pricing.as_deref(),
         LocalUsageQuery {
@@ -1234,7 +1234,7 @@ fn fold(request: &Request, lease: &Lease, token: String) -> Result<Batch, String
         },
         &|row| account_client_passes(&lease.account, row),
         &mut |row| {
-            let model = syrtis_core::canonical_model_id(&row.model_id);
+            let model = tokenbar_core::canonical_model_id(&row.model_id);
             let (state, target) = classify(&request.attribution, row, &model);
             let t = &row.tokens;
             let full = row_sum(&[t.input, t.output, t.cache_read, t.cache_write, t.reasoning]);
@@ -1398,7 +1398,7 @@ fn fold(request: &Request, lease: &Lease, token: String) -> Result<Batch, String
             // ponytail: oversized catalogs answer complete but stay uncached, so a
             // huge model set traverses again next time instead of pinning RAM.
             let mut models = BTreeSet::new();
-            syrtis_core::visit_local_usage_snapshot(
+            tokenbar_core::visit_local_usage_snapshot(
                 &lease.snapshot,
                 LocalUsageQuery {
                     hydrate_opencode_aliases: false,
@@ -1406,7 +1406,7 @@ fn fold(request: &Request, lease: &Lease, token: String) -> Result<Batch, String
                 },
                 &|row| account_client_passes(&lease.account, row),
                 &mut |row| {
-                    models.insert(syrtis_core::canonical_model_id(&row.model_id));
+                    models.insert(tokenbar_core::canonical_model_id(&row.model_id));
                 },
             )?;
             let catalog: Vec<String> = models.into_iter().collect();

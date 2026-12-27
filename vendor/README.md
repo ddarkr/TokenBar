@@ -4,14 +4,14 @@ id: vendor-readme
 kind: reference
 scope: repository
 read_when: tracing the former shared-engine dependency or current engine ownership
-last_verified: 2026-10-08
-sources: ["Cargo.toml", "crates/syrtis_core/Cargo.toml", "docs/knowledge/vendor-tokscale.md"]
+last_verified: 2026-12-27
+sources: ["Cargo.toml", "crates/tokenbar_core/Cargo.toml", "docs/knowledge/vendor-tokscale.md"]
 ---
 
 # Former shared Rust core
 
-Syrtis owns its Rust engine as ordinary source in
-[`crates/syrtis_core`](../crates/syrtis_core). The package is `syrtis-core`;
+TokenBar owns its Rust engine as ordinary source in
+[`crates/tokenbar_core`](../crates/tokenbar_core). The package is `tokenbar-core`;
 parsing, source synchronization, persistent usage, pricing, and aggregation are
 changed and verified with the app in this repository. Builds do not fetch or
 publish a separate engine repository and do not need recursive submodule setup.
@@ -19,8 +19,8 @@ publish a separate engine repository and do not need recursive submodule setup.
 The imported implementation derives from
 [tokscale](https://github.com/junhoyeo/tokscale) and the former
 [tokscale-core fork](https://github.com/Nanako0129/tokscale-core). Its MIT
-[license](../crates/syrtis_core/LICENSE), attribution, and inherited
-[upstream ledger](../crates/syrtis_core/UPSTREAM.md) remain with the source.
+[license](../crates/tokenbar_core/LICENSE), attribution, and inherited
+[upstream ledger](../crates/tokenbar_core/UPSTREAM.md) remain with the source.
 The ledger is historical provenance, not an integration or release gate.
 
 The last local dependency checkpoint was

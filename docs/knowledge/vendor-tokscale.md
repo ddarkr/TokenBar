@@ -3,16 +3,16 @@ status: active
 id: kb-vendor-tokscale
 kind: canonical
 scope: repository
-read_when: changing Syrtis engine code, persistent usage, parser output, or assessing an upstream-derived fix
-last_verified: 2026-10-16
-sources: ["Cargo.toml", "crates/syrtis_core/Cargo.toml", "crates/syrtis_core/UPSTREAM.md", "vendor/README.md", "docs/knowledge/architecture.md", "docs/knowledge/verification.md", "public issue #45", "public issue #118", "public Syrtis PR #114", "public TokenBar-Windows PR #12", "public TokenBar-Windows PR #20"]
+read_when: changing TokenBar engine code, persistent usage, parser output, or assessing an upstream-derived fix
+last_verified: 2026-12-27
+sources: ["Cargo.toml", "crates/tokenbar_core/Cargo.toml", "crates/tokenbar_core/UPSTREAM.md", "vendor/README.md", "docs/knowledge/architecture.md", "docs/knowledge/verification.md", "public issue #45", "public issue #118", "public Syrtis PR #114", "public TokenBar-Windows PR #12", "public TokenBar-Windows PR #20"]
 ---
 
-# Syrtis engine ownership and tokscale provenance
+# TokenBar engine ownership and tokscale provenance
 
 ## 文件目的
 
-Syrtis owns `syrtis-core` as ordinary source in [`crates/syrtis_core`](../../crates/syrtis_core), alongside its Rust FFI and Swift app. There is no active Git submodule, consumer pin, separate engine release, or upstream-integration requirement. The implementation derives from tokscale and the former shared fork; its MIT attribution and inherited [`UPSTREAM.md`](../../crates/syrtis_core/UPSTREAM.md) remain as provenance. [`vendor/README.md`](../../vendor/README.md) records the former dependency, not a current build prerequisite.
+TokenBar owns `tokenbar-core` as ordinary source in [`crates/tokenbar_core`](../../crates/tokenbar_core), alongside its Rust FFI and Swift app. There is no active Git submodule, consumer pin, separate engine release, or upstream-integration requirement. The implementation derives from tokscale and the former shared fork; its MIT attribution and inherited [`UPSTREAM.md`](../../crates/tokenbar_core/UPSTREAM.md) remain as provenance. [`vendor/README.md`](../../vendor/README.md) records the former dependency, not a current build prerequisite.
 
 ## 目錄
 
@@ -29,11 +29,11 @@ Syrtis owns `syrtis-core` as ordinary source in [`crates/syrtis_core`](../../cra
 
 ## Current boundary
 
-The app owns parsers, scanning, persistent usage, deduplication, pricing, and report folds in `crates/syrtis_core`. The C ABI bridge remains in `crates/tb_core_ffi`, with declarations in `Sources/CTB/include/ctb.h` and decoders in Swift. Engine and consumer changes are verified together in one repository.
+The app owns parsers, scanning, persistent usage, deduplication, pricing, and report folds in `crates/tokenbar_core`. The C ABI bridge remains in `crates/tb_core_ffi`, with declarations in `Sources/CTB/include/ctb.h` and decoders in Swift. Engine and consumer changes are verified together in one repository.
 
-> **直接修改 Syrtis-owned engine，不需另建 tokscale commit、review、pin 或 publication。** 仍需 regression、streaming／materialized、儲存遷移與受影響的 FFI／Swift 驗證；build 成功不代表使用量語意正確。沒有明確授權，不得 commit、push 或發布。
+> **直接修改 TokenBar-owned engine，不需另建 tokscale commit、review、pin 或 publication。** 仍需 regression、streaming／materialized、儲存遷移與受影響的 FFI／Swift 驗證；build 成功不代表使用量語意正確。沒有明確授權，不得 commit、push 或發布。
 
-Upstream parser or pricing fixes are optional inputs, selected only when useful to Syrtis. Preserve license attribution and the reason for adopted changes; do not require source equivalence with the external fork. Windows owns its own source and runtime validation.
+Upstream parser or pricing fixes are optional inputs, selected only when useful to TokenBar. Preserve license attribution and the reason for adopted changes; do not require source equivalence with the external fork. Windows owns its own source and runtime validation.
 
 ### Local fork integration history
 
@@ -58,7 +58,7 @@ Local fork 已以 disk-backed store／selection 取代歷史 parser cache 與 re
 | 定價 | [#48](https://github.com/Nanako0129/tokscale-core/pull/48) [#52](https://github.com/Nanako0129/tokscale-core/pull/52) [#53](https://github.com/Nanako0129/tokscale-core/pull/53) [#55](https://github.com/Nanako0129/tokscale-core/pull/55) [#59](https://github.com/Nanako0129/tokscale-core/pull/59) | Kimi／Daybreak／Cursor-tier 別名；GPT-5.6／GPT-6 超過 272K 整筆計價；OpenRouter 改存作者的 standard tier；Composer 2 cache write 標為免費、`claude-opus-41`／`claude-sonnet-4-0` 別名；provider hint 選到缺 272K 層的列時從 canonical 列補層 | 皆在快取之後計價，不 bump |
 | 記憶體 | [#63](https://github.com/Nanako0129/tokscale-core/pull/63) lazy cache namespaces、[#64](https://github.com/Nanako0129/tokscale-core/pull/64) 文件 | 串流報表路徑不再一開始就載入所有 namespace 的快取：每個 lane 第一次查詢前才載入自己的 namespace，用完即釋放其中未修改的項目（Claude 從不釋放；Codex 在所有 chunk 的 stage B 之後才釋放）。只改記憶體，輸出不變。engine PR #63 在維護者語料上量的暖快取 peak RSS：全部 client −8.2%（329.0→301.9 MiB），只看單一 client 時 cursor −88%、claude −32%、codex −29%；冷掃描不變（兩個 head 皆 629–662 MiB）。全部 client 只降 8.2%，因為 Claude lane 先跑且不釋放，Codex lane 期間兩個大 namespace 同時常駐；使用者已放寬原本約 10% 的門檻。Syrtis 端驗收（凍結 pricing、維護者語料，每條路徑依序跑四輪：舊 pin `6712ed8` 建快取 → 新 pin 暖升級 → 新 pin 冷快取 → 舊 pin 冷快取）：串流路徑以 `get_model_report`（`scan_messages_streaming`，與 graph／hourly／agents／window 報表同一條）量測 67 列；materialized 路徑以 `parse_local_clients`（eager `load()` ＋ `prune_missing_files()`，#63 重構過其讀取與 prune；FFI 的 `usage_tail`、`tb_probe` 走這條）依 client／provider／model 彙總 token 與訊息數，量測 68 列；在 `parse_local_clients` 裡只有 Claude 經由 source cache 讀取，其餘 client 直接 parse，所以這輪只對 14 列 Claude 有證明力（其中 13 列四輪逐位元相同，另 1 列是量測期間仍在寫入的 transcript）。兩條路徑上，兩個 pin 的輸出除了量測期間仍在寫入的 session 之外逐列相同；那些列在每個欄位上都隨執行先後單調增加、與哪個 pin 無關（舊 pin 最後跑，數字最大）。⚠️ 待決（A1，engine `UPSTREAM.md` 記錄）：串流路徑現在只 prune 本次掃描載入的 namespace，被篩掉或已無來源的 client，其已刪檔案的快取項會留在磁碟，直到某次掃描載入它；這些項目不會被讀到，只佔磁碟 | 不 bump：`CACHE_FORMAT_VERSION` 與所有 `parser_version` 不變 |
 
-`CACHE_FORMAT_VERSION` 維持 4；既有 namespace 只有 Kiro（1→2）與 Pi（2→3）前進 `parser_version`。`RESOLVER_CONTRACT_VERSION` 合計 1→3（#56、#62）；在這個 tree 裡 source-context identity 沒有正式消費者，Syrtis 看不到這項變化。**對 macOS 不只是 pin-only**：`crates/tb_core_ffi` 與 header 新增 additive 的 `tb_client_ids`，既有簽名都沒動（見 [`architecture.md`](architecture.md#windows-downstream-consumer)），SelfTest 用它斷言 engine 的每個 client id 都已在 `ClientRegistry` 註冊——`AppDelegate.effectivePublished` 與 `DiscordPresence.selectableClients` 只保留已註冊的 id，沒註冊的 client 用量會無聲消失，`omp` 就是這種情形。Swift 端在 `ClientRegistry`（名稱與顏色取自上游 `packages/frontend/src/lib/constants.ts` @ `fe72e1f9`；上游給 `reasonix`、`kimchi`、`omp` 的顏色分別與既有的 `antigravity-cli`、`goose`、`gjc` 相同，改用與所有已註冊顏色 ΔE76 ≥ 22 的替代色，SelfTest 斷言新 id 不與任何 client 同色）、`AgentIconView`／`IconGalleryView`（維護者確認過的官方 icon）與 SelfTest 加入新 id。新 client 的訂閱對應未查證，未加入 `UsageAttributionSettings`（見 [`architecture.md`](architecture.md#usage-attribution)）。Hindsight 只讀上游 tokscale CLI 寫出的用量檔，engine 與 Syrtis 都不寫入：使用者必須自行安裝上游 CLI 並定期執行 `tokscale hindsight sync`，Syrtis 才看得到 Hindsight 用量。
+`CACHE_FORMAT_VERSION` 維持 4；既有 namespace 只有 Kiro（1→2）與 Pi（2→3）前進 `parser_version`。`RESOLVER_CONTRACT_VERSION` 合計 1→3（#56、#62）；在這個 tree 裡 source-context identity 沒有正式消費者，Syrtis 看不到這項變化。**對 macOS 不只是 pin-only**：`crates/tb_core_ffi` 與 header 新增 additive 的 `tb_client_ids`，既有簽名都沒動（見 [`architecture.md`](architecture.md#windows-downstream-consumer)），SelfTest 用它斷言 engine 的每個 client id 都已在 `ClientRegistry` 註冊——`AppDelegate.effectivePublished` 只保留已註冊的 id，沒註冊的 client 用量會無聲消失，`omp` 就是這種情形。Swift 端在 `ClientRegistry`（名稱與顏色取自上游 `packages/frontend/src/lib/constants.ts` @ `fe72e1f9`；上游給 `reasonix`、`kimchi`、`omp` 的顏色分別與既有的 `antigravity-cli`、`goose`、`gjc` 相同，改用與所有已註冊顏色 ΔE76 ≥ 22 的替代色，SelfTest 斷言新 id 不與任何 client 同色）、`AgentIconView`／`IconGalleryView`（維護者確認過的官方 icon）與 SelfTest 加入新 id。新 client 的訂閱對應未查證，未加入 `UsageAttributionSettings`（見 [`architecture.md`](architecture.md#usage-attribution)）。Hindsight 只讀上游 tokscale CLI 寫出的用量檔，engine 與 Syrtis 都不寫入：使用者必須自行安裝上游 CLI 並定期執行 `tokscale hindsight sync`，Syrtis 才看得到 Hindsight 用量。
 
 ⚠️ **使用者會看到**：GPT-5.6／GPT-6 的長請求（input＋cache read 超過 272K）改按整筆長 context 費率計；OpenRouter 價格改用作者的 standard tier（先前存的是半價的 Flex，`gpt-6-astra` 等 31 個模型的 OpenRouter 價因此加倍，`gpt-5.6-sol-pro` 因列價等於 fast tier 變為 standard 的 2 倍，是已知例外）；provider hint 選到缺 272K 層的列時改照 canonical 列計價。Kiro 帶 credits 的訊息改顯示 credits 換算的費用，升級後第一次掃描會因 Kiro 與 Pi 重新 parse 而稍慢。新 client 的用量出現在各自的分頁。**Oh My Pi 的用量從 Pi 改歸 `omp`**：Pi 分頁的歷史會下降、Oh My Pi 分頁出現同等的量。兩個目錄沒有共同紀錄時總量不變；同一筆紀錄同時存在 `~/.pi` 與 `~/.omp` 時（例如複製過去的 session），以前在單一 `pi` lane 裡只算一次，現在 `pi` 與 `omp` 各算一次（engine 刻意不做跨 client 去重，與上游相同），總量會上升。**實測**（維護者機器，model report，凍結 pricing 副本、`TOKSCALE_PRICING_CACHE_ONLY=1`；先以舊 pin `319ffa8` 建快取，再以新 pin 對同一個 config dir 跑暖升級、對全新 config dir 跑冷快取）：在 `6712ed8` 重跑：67 列 token 全部守恆，暖升級與冷快取逐列相同（唯一差異是量測期間仍在寫入的 Claude `claude-opus-5-5` transcript，三次依序執行時單調增長）；費用變動的只有 4 列——Claude Code `gpt-5.6-sol` $355.25→$449.17（+26.44%）、Codex `gpt-5.6-sol` $5,901.37→$6,397.37（+8.40%）、Codex `gpt-6-astra` $196.53→$320.60、OpenCode `gpt-5.4` $79.94→$86.29。OpenRouter standard tier 的修正發生在抓取價格的那一步，這次比對的兩個 pin 讀同一份價格檔，所以不在上面四列裡：engine PR #53 以 live 抓取比對，319 個模型中 32 個不同，本機只有 `gpt-6-astra` 一列受影響（Claude Code $5.91→$11.82、Codex $98.27→$196.53，各 +100%）。本機沒有 ZCode、Augment、Hindsight、Muse、Reasonix、Kimchi、Senpi、Pi、Oh My Pi、Kiro 或 Kimi Work 的資料，這些只有 engine 的 hermetic 測試與 mutation 檢查覆蓋。Kiro 的 credits 費用不會觸發 `implausibleCostRatio`：每 credit $0.04，遠低於同一輪 token 的牌價估算，而那個守衛只看偏高的方向（推算，未實測）。
 
@@ -110,7 +110,7 @@ Follow-up engine [PR #3](https://github.com/Nanako0129/tokscale-core/pull/3) mer
 | Presentation | Syrtis [issue #118](https://github.com/Nanako0129/syrtis/issues/118): since engine PR #46 the report-grouping fold maps `grok-<version>-build` to `grok-<version>`, and Syrtis's `ModelGrouping.groupID` applies the same rule to graph-derived surfaces (case table `Tests/fixtures/model-grouping-cases.json`). Raw ids stay in pricing, cache identity and graph keys. The rule does not repair parser attribution and never absorbs `grok-unknown`. |
 | Upstream status | [`junhoyeo/tokscale#849`](https://github.com/junhoyeo/tokscale/issues/849) remains open. Closed, unmerged [PR #924](https://github.com/junhoyeo/tokscale/pull/924) does not contain this current-schema attribution fix. |
 
-The immutable implementation ledger for the Windows-adopted attribution revision remains [`UPSTREAM.md` at `84e0d66`](https://github.com/Nanako0129/tokscale-core/blob/84e0d66413d4e0d87b734f66f7a848b3bc323258/UPSTREAM.md); Syrtis retains the inherited [engine ledger](../../crates/syrtis_core/UPSTREAM.md) as provenance. The Windows consumer migration reviewed the complete engine delta from `b31e394` and ran its normal gates: hosted x64 and ARM64 builds, packaged-FFI, and the 119-case cross-check, plus a same-snapshot comparison in which `totalTokens` stayed byte-identical at 333,370,649 while the model bucket count moved 4 → 3. That adoption was limited to the reviewed gitlink advance. At the historical public `726efd7` checkpoint, since the then-last released pin `319ffa8`, the range adds one additive entry point to `crates/tb_core_ffi` and the header, `tb_client_ids` (with #461; #463's `6712ed8` → `726efd7` touches no FFI), which SelfTest uses to require that every engine client id is registered in Swift; no existing entry point's signature moves. Under the signature rule the Windows port is notified with no porting obligation, the same disposition as the earlier additive `tb_set_keychain_consent` (see [`architecture.md`](architecture.md)); Windows still needs its own registry entries for the new client ids. The advance to `319ffa8` added one test there, the shared model-grouping case table, and no production code; the one-line fill for the engine's `cache_write_1h` field landed with the `044153f` → `65511b8` advance — but **advancing the Windows pin will still require that same one-line fill in its own FFI crate**, because the `TokenBreakdown` literal there is exhaustive too — and that fill is now `cache_write_1h: entry.cache_write`, not `0`; see the Current boundary section for why the direction of the error, not its size, is what makes `0` unsafe. Its crosscheck oracle pins a fixed macOS commit rather than `main` (the value is owned by the Windows repository's CI configuration and is not restated here), so this advance cannot turn that job red; the oracle's own drift does grow, and advancing the Windows pin later will surface what accumulated in between.
+The immutable implementation ledger for the Windows-adopted attribution revision remains [`UPSTREAM.md` at `84e0d66`](https://github.com/Nanako0129/tokscale-core/blob/84e0d66413d4e0d87b734f66f7a848b3bc323258/UPSTREAM.md); TokenBar retains the inherited [engine ledger](../../crates/tokenbar_core/UPSTREAM.md) as provenance. The Windows consumer migration reviewed the complete engine delta from `b31e394` and ran its normal gates: hosted x64 and ARM64 builds, packaged-FFI, and the 119-case cross-check, plus a same-snapshot comparison in which `totalTokens` stayed byte-identical at 333,370,649 while the model bucket count moved 4 → 3. That adoption was limited to the reviewed gitlink advance. At the historical public `726efd7` checkpoint, since the then-last released pin `319ffa8`, the range adds one additive entry point to `crates/tb_core_ffi` and the header, `tb_client_ids` (with #461; #463's `6712ed8` → `726efd7` touches no FFI), which SelfTest uses to require that every engine client id is registered in Swift; no existing entry point's signature moves. Under the signature rule the Windows port is notified with no porting obligation, the same disposition as the earlier additive `tb_set_keychain_consent` (see [`architecture.md`](architecture.md)); Windows still needs its own registry entries for the new client ids. The advance to `319ffa8` added one test there, the shared model-grouping case table, and no production code; the one-line fill for the engine's `cache_write_1h` field landed with the `044153f` → `65511b8` advance — but **advancing the Windows pin will still require that same one-line fill in its own FFI crate**, because the `TokenBreakdown` literal there is exhaustive too — and that fill is now `cache_write_1h: entry.cache_write`, not `0`; see the Current boundary section for why the direction of the error, not its size, is what makes `0` unsafe. Its crosscheck oracle pins a fixed macOS commit rather than `main` (the value is owned by the Windows repository's CI configuration and is not restated here), so this advance cannot turn that job red; the oracle's own drift does grow, and advancing the Windows pin later will surface what accumulated in between.
 
 ## Selective-port method
 
@@ -119,7 +119,7 @@ flowchart TD
     HEAD[Refresh tokscale upstream] --> DIFF[Read each real diff]
     DIFF --> CLASSIFY{Classify each part}
     CLASSIFY -->|already present| RECORD[Record no action]
-    CLASSIFY -->|take| PORT[Apply narrow hunk in Syrtis engine]
+    CLASSIFY -->|take| PORT[Apply narrow hunk in TokenBar engine]
     CLASSIFY -->|adapt| ADAPT[Preserve durable usage and report contracts]
     CLASSIFY -->|defer or skip| EXPLAIN[Record rationale]
     PORT --> FIXTURE[Add old-fail/new-pass fixture]
@@ -132,10 +132,10 @@ flowchart TD
 |---|---|
 | Reference | Re-fetch and record the upstream commit being assessed; do not use a stale plan line number as evidence |
 | Diff | Read the actual diff, including multipart commits whose title understates runtime changes |
-| Port | Apply the selected change in `crates/syrtis_core`; preserve app-specific storage, authority, and report contracts |
-| Adapt | Keep shared streaming lanes, report filters, and cache identity explicit; keep Syrtis-only FFI mapping in `crates/tb_core_ffi` |
-| Verify | Test affected parser output, cache rebuild, streaming behavior, and materialized parity together with Syrtis's consumer gates |
-| Record | Record the adopted change and regression evidence in Syrtis; no separate engine commit, review, or publication is required |
+| Port | Apply the selected change in `crates/tokenbar_core`; preserve app-specific storage, authority, and report contracts |
+| Adapt | Keep shared streaming lanes, report filters, and cache identity explicit; keep TokenBar-only FFI mapping in `crates/tb_core_ffi` |
+| Verify | Test affected parser output, cache rebuild, streaming behavior, and materialized parity together with TokenBar's consumer gates |
+| Record | Record the adopted change and regression evidence in TokenBar; no separate engine commit, review, or publication is required |
 
 ## Shared adaptation families
 
@@ -144,7 +144,7 @@ flowchart TD
 | Streaming reports | `scan_messages_streaming`, per-client dedup sets, cross-source authority selectors, `StreamingAggregator`, `SessionizeAccumulator`, and Agents report parity remain local seams |
 | Cache | Fingerprints, mtime probes, topology-sensitive in-process report tokens, sibling dependencies, pruning exceptions, schema decisions, and cached attribution rebuilds are local until upstream has the same architecture |
 | Pricing | Cache-rate backfill and refreshable pricing are local behavior; upstream cost-provenance ports must not erase them |
-| FFI | Report client slices, hourly/Agents filtering, bounded totals, and thin mappers are Syrtis-specific consumers |
+| FFI | Report client slices, hourly/Agents filtering, bounded totals, and thin mappers are TokenBar-specific consumers |
 | Discovery | Cowork, local client lanes, and platform-specific scanner roots may be local even when the parser originates upstream |
 | Defensive fixes | Saturating folds, placeholder-row removal, trace-scoped identity, malformed-input handling, and bounded Windows atomic-replacement retries require their own regression evidence |
 
@@ -230,4 +230,4 @@ Registry source inventory 是 Syrtis 42 個、上游 57 個 clients；Syrtis-onl
 | Did parser output or attribution change? | Local schema decision plus stale-cache regression |
 | Does a sibling source reach all consumers? | Fingerprint, lane, mtime, and prune tests |
 | Does FFI expose a pre-aggregation filter? | C header, Rust mapper, Swift decoder, report parity fixture |
-| Is the result still selective? | Focused fidelity note explaining included and excluded changes, plus the tested Syrtis-owned source state |
+| Is the result still selective? | Focused fidelity note explaining included and excluded changes, plus the tested TokenBar-owned source state |

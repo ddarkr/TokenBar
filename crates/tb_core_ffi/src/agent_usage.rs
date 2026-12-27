@@ -47,7 +47,7 @@ const CLAUDE_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 // outlives model retirements.
 const CLAUDE_PROBE_MODEL: &str = "claude-haiku-4-5";
 // Keychain generic-password service holding a RAW setup-token (`sk-ant-oat01-…`),
-// the launch-method-independent way to hand Syrtis a token for the limits card:
+// the launch-method-independent way to hand TokenBar a token for the limits card:
 //   security add-generic-password -a "$USER" -s tokenbar-claude-oauth-token -w "<token>"
 const CLAUDE_RAW_TOKEN_KEYCHAIN_SERVICE: &str = "tokenbar-claude-oauth-token";
 
@@ -1887,7 +1887,7 @@ async fn fetch_grok(id: ProviderId) -> Option<AgentUsageSnapshot> {
                 updated_at: now.to_rfc3339_opts(SecondsFormat::Millis, true),
                 identity: data.identity,
                 account_scope: data.account_scope,
-                // Grok has no authoritative owner ID in anything Syrtis fetches.
+                // Grok has no authoritative owner ID in anything TokenBar fetches.
                 history_scope: agent_account_scope::resolve_history_scope("grok", None),
                 windows: data.windows,
                 credits: None,
@@ -1920,7 +1920,7 @@ async fn fetch_kiro(id: ProviderId) -> Option<AgentUsageSnapshot> {
                         updated_at: now.to_rfc3339_opts(SecondsFormat::Millis, true),
                         identity: data.identity,
                         account_scope: data.account_scope,
-                        // Kiro has no authoritative owner ID in what Syrtis fetches.
+                        // Kiro has no authoritative owner ID in what TokenBar fetches.
                         history_scope: agent_account_scope::resolve_history_scope("kiro", None),
                         windows: data.windows,
                         credits: None,
@@ -1996,7 +1996,7 @@ async fn fetch_opencode_go(id: ProviderId) -> Option<AgentUsageSnapshot> {
                         updated_at: now.to_rfc3339_opts(SecondsFormat::Millis, true),
                         identity: data.identity,
                         account_scope: data.account_scope,
-                        // OpenCode Go has no authoritative owner ID in what Syrtis fetches.
+                        // OpenCode Go has no authoritative owner ID in what TokenBar fetches.
                         history_scope: agent_account_scope::resolve_history_scope("opencode", None),
                         windows: data.windows,
                         credits: None,
@@ -3575,24 +3575,24 @@ const CLAUDE_STORED_LOGIN_MALFORMED_ERROR: &str =
 const CLAUDE_STORED_LOGIN_NO_ACCESS_TOKEN_ERROR: &str =
     "Claude credentials could not be loaded: the stored login has no access token.";
 const CLAUDE_SETUP_KEYCHAIN_SPAWN_ERROR: &str =
-    "The Syrtis setup-token Keychain item could not be read: the Keychain could not be queried.";
+    "The TokenBar setup-token Keychain item could not be read: the Keychain could not be queried.";
 const CLAUDE_SETUP_KEYCHAIN_SIGNAL_ERROR: &str =
-    "The Syrtis setup-token Keychain item could not be read (security was stopped by a signal).";
+    "The TokenBar setup-token Keychain item could not be read (security was stopped by a signal).";
 const CLAUDE_SETUP_KEYCHAIN_NOT_TEXT_ERROR: &str =
-    "The Syrtis setup-token Keychain item is not text.";
-const CLAUDE_SETUP_KEYCHAIN_EMPTY_ERROR: &str = "The Syrtis setup-token Keychain item is empty.";
+    "The TokenBar setup-token Keychain item is not text.";
+const CLAUDE_SETUP_KEYCHAIN_EMPTY_ERROR: &str = "The TokenBar setup-token Keychain item is empty.";
 /// An extra config directory is configured but its Keychain item holds no
 /// usable login. Distinct from the primary's unconfigured message: there is no
 /// setup-token fallback for an isolated account, and naming one would send the
 /// user to a credential that belongs to the other account.
 const CLAUDE_EXTRA_UNCONFIGURED_ERROR: &str = "No Claude login found for this config directory. Run `claude` with CLAUDE_CONFIG_DIR set to it.";
-/// Syrtis refreshes only the primary directory's credential in place, so an
+/// TokenBar refreshes only the primary directory's credential in place, so an
 /// isolated account's expired token has to be rotated by Claude Code itself.
 const CLAUDE_EXTRA_EXPIRED_ERROR: &str = "Claude credentials for this config directory have expired. Run `claude` with CLAUDE_CONFIG_DIR set to it.";
 
 /// Full-login credentials: structured `claudeAiOauth` blobs (Keychain
 /// `Claude Code-credentials`, then `~/.claude/.credentials.json`) plus the
-/// Syrtis env override. Only a genuinely missing higher-priority store falls
+/// TokenBar env override. Only a genuinely missing higher-priority store falls
 /// through; the explicit #26 logout shape stops full-login precedence.
 fn load_claude_login_credentials() -> ClaudeLoginResolution {
     match load_claude_credentials_from_environment() {
@@ -3689,7 +3689,7 @@ async fn resolve_claude_code_oauth_token() -> Option<ResolvedClaudeToken> {
         })
 }
 
-/// The `tokenbar-claude-oauth-token` Keychain item (a Syrtis-specific setup
+/// The `tokenbar-claude-oauth-token` Keychain item (a TokenBar-specific setup
 /// token). A last-resort fallback, below the stored `/login`.
 fn resolve_claude_keychain_token() -> Result<Option<ResolvedClaudeToken>, String> {
     load_claude_raw_token_from_keychain().map(|token| {
@@ -3872,7 +3872,7 @@ fn claude_raw_token_output(exit: Option<i32>, stdout: Vec<u8>) -> Result<Option<
         Some(44) => return Ok(None),
         Some(code) => {
             return Err(format!(
-                "The Syrtis setup-token Keychain item could not be read (security exit {code})."
+                "The TokenBar setup-token Keychain item could not be read (security exit {code})."
             ))
         }
         None => return Err(CLAUDE_SETUP_KEYCHAIN_SIGNAL_ERROR.to_string()),
@@ -4620,7 +4620,7 @@ where
 
 /// Replace `path` atomically: write a sibling temp file, then rename over the
 /// target. A crash or partial write leaves the original credentials intact
-/// rather than a truncated file that would break both Syrtis and the Claude
+/// rather than a truncated file that would break both TokenBar and the Claude
 /// CLI (the rename is atomic within one filesystem).
 fn atomic_write(path: &Path, data: &str) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| {
@@ -4673,7 +4673,7 @@ fn atomic_write(path: &Path, data: &str) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
-    if let Err(error) = syrtis_core::fs_atomic::replace_file(&tmp, path) {
+    if let Err(error) = tokenbar_core::fs_atomic::replace_file(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("replace {}: {}", path.display(), error));
     }
@@ -4998,7 +4998,7 @@ fn save_codex_credentials(
 }
 
 /// Restore the pre-refresh Codex root only while this refresh still owns the
-/// exact root it persisted. External Codex writers do not share Syrtis's
+/// exact root it persisted. External Codex writers do not share TokenBar's
 /// refresh lock, so the compare-to-rename interval remains a known residual
 /// window rather than a filesystem compare-and-swap.
 fn rollback_codex_credentials_if_unchanged(
@@ -7308,7 +7308,7 @@ mod tests {
                 Some(51),
                 vec![],
                 KEYCHAIN_EXIT_51,
-                "The Syrtis setup-token Keychain item could not be read (security exit 51).",
+                "The TokenBar setup-token Keychain item could not be read (security exit 51).",
             ),
             (
                 None,

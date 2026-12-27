@@ -28,7 +28,7 @@ pub(crate) struct TraceRate {
 type TraceGroups = HashMap<(String, String, String), (i64, u32)>;
 
 struct TailSnapshot {
-    snapshot: syrtis_core::LocalUsageSnapshot,
+    snapshot: tokenbar_core::LocalUsageSnapshot,
     registry_generation: u64,
     cutoff: i64,
 }
@@ -52,18 +52,18 @@ impl UsageTailer {
         self.tick_with_options(crate::LocalSourceContext::current().parse_options(None, None))
     }
 
-    fn tick_with_options(&self, options: syrtis_core::LocalParseOptions) -> Result<(), String> {
+    fn tick_with_options(&self, options: tokenbar_core::LocalParseOptions) -> Result<(), String> {
         let registry_generation = crate::root_generation();
-        let context = syrtis_core::ResolvedLocalSourceContext::capture(
+        let context = tokenbar_core::ResolvedLocalSourceContext::capture(
             options.home_dir.as_ref().map(PathBuf::from),
             options.use_env_roots,
             options.scanner_settings.clone(),
         )
         .map_err(|_| "live usage source context unavailable".to_string())?;
-        let snapshot = syrtis_core::synchronize_local_usage(
+        let snapshot = tokenbar_core::synchronize_local_usage(
             &context,
             options,
-            syrtis_core::LocalUsageSelection::LocalClients,
+            tokenbar_core::LocalUsageSelection::LocalClients,
         )?;
         let mut current = self.snapshot.lock();
         if registry_generation != crate::root_generation() {
@@ -79,7 +79,7 @@ impl UsageTailer {
 
     fn with_snapshot<T>(
         &self,
-        query: impl FnOnce(&syrtis_core::LocalUsageSnapshot, i64) -> Result<T, String>,
+        query: impl FnOnce(&tokenbar_core::LocalUsageSnapshot, i64) -> Result<T, String>,
     ) -> Result<T, String> {
         let current = self.snapshot.lock();
         let current = current.as_ref().ok_or("live usage snapshot unavailable")?;
@@ -121,18 +121,18 @@ impl UsageTailer {
 }
 
 fn visit_snapshot(
-    snapshot: &syrtis_core::LocalUsageSnapshot,
+    snapshot: &tokenbar_core::LocalUsageSnapshot,
     cutoff: i64,
     window_secs: i64,
     now: i64,
-    sink: &mut impl FnMut(&syrtis_core::UnifiedMessage),
+    sink: &mut impl FnMut(&tokenbar_core::UnifiedMessage),
 ) -> Result<(), String> {
     let cutoff = now
         .saturating_sub(window_secs.saturating_mul(1000))
         .max(cutoff);
-    syrtis_core::visit_local_usage_snapshot(
+    tokenbar_core::visit_local_usage_snapshot(
         snapshot,
-        syrtis_core::LocalUsageQuery {
+        tokenbar_core::LocalUsageQuery {
             from_ms: Some(cutoff),
             // The live clock is inclusive; later-dated rows are not live yet.
             // At i64::MAX no representable timestamp needs an upper bound.
@@ -146,7 +146,7 @@ fn visit_snapshot(
 }
 
 pub(crate) fn rate_from_snapshot(
-    snapshot: &syrtis_core::LocalUsageSnapshot,
+    snapshot: &tokenbar_core::LocalUsageSnapshot,
     cutoff: i64,
     window_secs: i64,
     now: i64,
@@ -162,7 +162,7 @@ pub(crate) fn rate_from_snapshot(
 }
 
 pub(crate) fn trace_from_snapshot(
-    snapshot: &syrtis_core::LocalUsageSnapshot,
+    snapshot: &tokenbar_core::LocalUsageSnapshot,
     cutoff: i64,
     window_secs: i64,
     now: i64,
@@ -178,7 +178,7 @@ pub(crate) fn trace_from_snapshot(
 }
 
 pub(crate) fn trace_rate_from_snapshot(
-    snapshot: &syrtis_core::LocalUsageSnapshot,
+    snapshot: &tokenbar_core::LocalUsageSnapshot,
     cutoff: i64,
     window_secs: i64,
     now: i64,
@@ -203,7 +203,7 @@ pub(crate) fn trace_rate_from_snapshot(
 fn add_trace_rate(
     total: &mut i64,
     groups: &mut TraceGroups,
-    message: &syrtis_core::UnifiedMessage,
+    message: &tokenbar_core::UnifiedMessage,
 ) {
     let tokens = event_total(message);
     // Keep the chronological scalar fold independent of per-key saturation.
@@ -211,7 +211,7 @@ fn add_trace_rate(
     add_trace(groups, message, tokens);
 }
 
-fn add_trace(groups: &mut TraceGroups, message: &syrtis_core::UnifiedMessage, tokens: i64) {
+fn add_trace(groups: &mut TraceGroups, message: &tokenbar_core::UnifiedMessage, tokens: i64) {
     let key = (
         message.client.clone(),
         message
@@ -242,7 +242,7 @@ fn finish_trace(groups: TraceGroups, window_secs: i64) -> Vec<TraceBucket> {
     out
 }
 
-fn event_total(message: &syrtis_core::UnifiedMessage) -> i64 {
+fn event_total(message: &tokenbar_core::UnifiedMessage) -> i64 {
     let tokens = &message.tokens;
     tokens
         .input
@@ -275,13 +275,13 @@ mod tests {
             ("shared", i64::MIN, 0, i32::MAX),
             ("shared", 0, 0, i32::MAX),
         ] {
-            let mut message = syrtis_core::UnifiedMessage::new(
+            let mut message = tokenbar_core::UnifiedMessage::new(
                 "opencode",
                 model,
                 "openai",
                 "session",
                 0,
-                syrtis_core::TokenBreakdown {
+                tokenbar_core::TokenBreakdown {
                     input,
                     output,
                     ..Default::default()
@@ -311,17 +311,18 @@ mod tests {
 
     #[test]
     fn disk_tail_expires_without_source_reads_and_preserves_overflow_and_last_good() {
-        if std::env::var_os("SYRTIS_DISK_TAIL_CHILD").is_none() {
+        if std::env::var_os("TOKENBAR_DISK_TAIL_CHILD").is_none() {
             let isolated = tempfile::TempDir::new().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "usage_tail::tests::disk_tail_expires_without_source_reads_and_preserves_overflow_and_last_good", "--nocapture"])
                 .env_clear()
                 .env("HOME", isolated.path())
+                .env("TMPDIR", isolated.path())
                 .env("TOKSCALE_CONFIG_DIR", isolated.path().join("config"))
                 .env("XDG_CONFIG_HOME", isolated.path().join("xdg-config"))
                 .env("XDG_DATA_HOME", isolated.path().join("data"))
                 .env("TOKSCALE_PRICING_CACHE_ONLY", "1")
-                .env("SYRTIS_DISK_TAIL_CHILD", "1")
+                .env("TOKENBAR_DISK_TAIL_CHILD", "1")
                 .output().unwrap();
             assert!(
                 output.status.success(),
@@ -347,7 +348,7 @@ mod tests {
                 "tokens":{"input":input,"output":19,"reasoning":23,"cache":{"read":29,"write":31}}
             }).to_string()).unwrap();
         }
-        let options = syrtis_core::LocalParseOptions {
+        let options = tokenbar_core::LocalParseOptions {
             home_dir: Some(home.path().to_string_lossy().into_owned()),
             clients: Some(vec!["opencode".to_string()]),
             ..Default::default()

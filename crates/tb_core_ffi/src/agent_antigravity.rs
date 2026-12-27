@@ -1476,7 +1476,7 @@ where
         })?
         .to_string();
 
-    // The provider refresh lock serializes Syrtis writers, but the credential
+    // The provider refresh lock serializes TokenBar writers, but the credential
     // file has no cross-process compare-and-swap. Re-reading closes the network
     // wait race; an external writer can still race this check and atomic rename.
     let mut current_creds = load_remote_credentials(creds_path).map_err(|_| {
@@ -1583,7 +1583,7 @@ fn write_creds_atomic(path: &Path, creds: &Value) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
     }
-    if let Err(error) = syrtis_core::fs_atomic::replace_file(&tmp, path) {
+    if let Err(error) = tokenbar_core::fs_atomic::replace_file(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
     }
@@ -2059,7 +2059,7 @@ async fn agy_cli_artifact_candidates(throttle_login_shell: bool) -> Vec<PathBuf>
 
     // PATH is the normal resolution rule. Only start a login shell when the
     // GUI process did not inherit a usable PATH entry. Do not cache an empty
-    // result: the CLI may be installed after Syrtis has started.
+    // result: the CLI may be installed after TokenBar has started.
     let candidates =
         if let Some(path) = executable_from_path(std::env::var_os("PATH").as_deref(), "agy") {
             vec![path]
@@ -2307,14 +2307,14 @@ fn gemini_home_from(
 // ── Captured accounts (extra Google accounts copied from agy's login) ─────────
 //
 // A captured account is a second Google login the user signed `agy` into once
-// and asked Syrtis to keep. Capture copies that login's refresh token, plus the
-// OAuth client that issued it, into a login-keychain item Syrtis owns; every
+// and asked TokenBar to keep. Capture copies that login's refresh token, plus the
+// OAuth client that issued it, into a login-keychain item TokenBar owns; every
 // later poll refreshes from that item and calls the same Code Assist quota
 // methods as the primary remote route.
 //
 // It deliberately does not reuse the primary's file-bound refresh path
 // (`refresh_access_token_with`): that path exists to share a credential with an
-// external writer, and this item has exactly one writer, Syrtis. So there is no
+// external writer, and this item has exactly one writer, TokenBar. So there is no
 // refresh lock, no lineage binding and no compare-and-swap.
 //
 // What crosses each boundary:
@@ -2322,7 +2322,7 @@ fn gemini_home_from(
 //   `/usr/bin/security -w` when the user presses Capture, or once per login
 //   change while automatic capture is on (`auto_capture_with`), and never
 //   written. The poll path reads only its attributes (`login_marker_with`).
-// - Syrtis's item (`CAPTURED_SERVICE`, account = key) is written through a
+// - TokenBar's item (`CAPTURED_SERVICE`, account = key) is written through a
 //   `/usr/bin/security -i` child that receives the command on stdin, so the
 //   secret is never on an argv; reads use `-w` and print only to our pipe.
 // - The raw Google `sub` never leaves `capture_with` / `auto_capture_with`.
@@ -2333,7 +2333,7 @@ fn gemini_home_from(
 //   token, sub, key, email, `security` stderr, serde text or Google
 //   `error_description`.
 
-/// Keychain service of the items Syrtis writes for captured accounts.
+/// Keychain service of the items TokenBar writes for captured accounts.
 const CAPTURED_SERVICE: &str = "com.nyanako.tokenbar.antigravity-account";
 const SECURITY_TOOL: &str = "/usr/bin/security";
 /// Domain separator for `captured_key`, so the key cannot collide with a
@@ -3046,7 +3046,7 @@ fn lock_tokens(
 /// read the item and refresh once. The item is written only when Google
 /// returns a refresh token different from the stored one.
 ///
-/// ponytail: no cross-process lock. Two Syrtis processes refreshing one
+/// ponytail: no cross-process lock. Two TokenBar processes refreshing one
 /// captured account both succeed, because Google issues a new access token
 /// without rotating the refresh token (S1: U1 and U2 both unrotated). A lock is
 /// added only if rotation is ever observed, which is a stop condition.
@@ -3155,7 +3155,7 @@ impl CaptureError {
     }
 }
 
-/// Copy agy's current login into a Syrtis-owned item and return its key and
+/// Copy agy's current login into a TokenBar-owned item and return its key and
 /// label. Nothing is written unless the token refreshed with its own issuing
 /// client and any `id_token` in that response names the same `sub`.
 async fn capture_with<I: CapturedIo>(io: &I) -> Result<CapturedAccount, CaptureError> {
@@ -6464,7 +6464,7 @@ mod captured_account_tests {
     /// The maintainer's real round trip (S2 merge gate). It touches the login
     /// keychain and the network, so it never runs in CI:
     /// `cargo test -p tb_core_ffi --lib real_capture_fetch_remove_round_trip -- --ignored --nocapture`
-    /// with Syrtis quit and agy signed into an account not captured in
+    /// with TokenBar quit and agy signed into an account not captured in
     /// production. Prints only the key prefix, the window count and pass/fail.
     #[tokio::test]
     #[ignore = "reads agy's login and writes the login keychain; run by the maintainer"]

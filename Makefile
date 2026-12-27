@@ -1,9 +1,9 @@
 # Build order matters: the Rust staticlib must exist before swift build links.
-# Run everything from the repo root (the -L path in Package.swift is relative).
+# Run from the repo root (the archive path in Package.swift is relative).
 # Xcode 27's swiftbuild engine records SDK 14 in LC_BUILD_VERSION, disabling
 # native Liquid Glass. The native engine preserves SDK 27 and deployment 14.
 
-.PHONY: all rust build run clean check-docs selftest selftest-bundled
+.PHONY: all rust build release bundle run clean check-docs selftest selftest-bundled
 
 all: build
 
@@ -24,88 +24,41 @@ build: rust
 # .build/debug, which only SwiftPM creates. Running it before a build fails on a
 # fresh or freshly cleaned checkout.
 run: build
-	swift run --build-system native Syrtis
+	swift run --build-system native TokenBar
 
 # Several assertions compare against English UI copy, so the language is
 # pinned here rather than inherited from the developer's Mac.
 selftest: build
-	swift run --build-system native Syrtis --selftest -AppleLanguages "(en)"
+	swift run --build-system native TokenBar --selftest -AppleLanguages "(en)"
 
-# The same suite from the configuration that ships: release, inside a .app.
-#
-# `selftest` above compiles debug and runs the bare executable, so no assertion
-# there can observe `Bundle.main.bundleIdentifier` being set — and that is a
-# difference a value can be keyed on to be one thing where the suite looks and
-# another where it ships. Three source scans were written against that class in
-# #146 and all three were escaped, because the gap is not in the source text.
-# See the constants in DiscordIPC.swift.
-#
-# Not a superset of `selftest`: assertions behind `#if DEBUG` do not exist in
-# release, so this run is the smaller one. Both are gates; neither replaces
-# the other.
-#
-# The identity below is the one knob, and it trades two hazards against each
-# other. A bundled run resolves `UserDefaults.standard` to whatever domain the
-# identifier names, and this suite does write there — `PopoverChrome.heightKey`
-# and the dashboard year key are staged and restored, because the production
-# types read `.standard` directly. Under the shipping identifier those writes
-# land in the installed app's own preferences.
-#
-# So the default is a throwaway, and that is the WEAKER gate: it catches a value
-# keyed on the identifier being nil, but not one keyed on the production string
-# itself, which would take the safe branch here and the other branch only once
-# installed. CI closes that by passing the empty override, which is what the
-# push-to-main gate actually runs — see .github/workflows/ci-release.yml. An ephemeral
-# runner has no installation to pollute; a developer's Mac does.
-#
-# Empty means "whatever scripts/bundle.sh defaults to", which IS the shipping
-# identifier — deliberately not spelled out again here, so a future rename has
-# one place to change and cannot silently weaken this gate to a string that no
-# longer matches.
-#
-# The app NAME is not a second knob. It was, briefly, and it reintroduced the
-# same escape one attribute over: `CFBundleName == "Syrtis"`, or a check on
-# the bundle URL ending in `Syrtis.app`, would have taken the safe branch in a
-# gate whose bundle was called something else. So this assembles a real
-# `Syrtis.app` and keeps it out of the way by directory instead — OUT_DIR, not
-# APP_DISPLAY — which also still leaves a hand-built `dist/Syrtis.app` alone.
-#
-# What remains different from a released bundle, stated rather than discovered
-# one review round at a time: the install path (`dist/selftest/` and not
-# `/Applications/`), the version and build number (bundle.sh's defaults, since
-# release.yml passes the real ones), and the signature (ad-hoc, not Developer
-# ID). A value keyed on any of those is outside what this gate can observe, and
-# no arrangement of a locally assembled bundle closes that — only installing a
-# notarized build would. The three that ARE observable here are the identifier,
-# the name, and the release configuration itself.
+# Test the release executable with its shipping app name and resources.
+# Use a separate defaults domain locally: the tests write to UserDefaults.
+# CI passes SELFTEST_BUNDLE_ID= to exercise the shipping identifier on an
+# ephemeral runner. Debug-only assertions still require `make selftest`.
 SELFTEST_BUNDLE_ID ?= com.nyanako.tokenbar.selftest
-selftest-bundled: rust
-	@$(call relink_if_stale,release)
-# scripts/bundle.sh builds release with the native engine, which keeps an
-# imported CTB module built against the previous header. Without this the
-# bundled ABI-seam gate can pass on an incremental checkout against
-# declarations the library no longer has — the exact failure the debug target
-# already guards.
-	@$(call rebuild_if_header_stale,release)
+selftest-bundled:
 	BUNDLE_ID=$(SELFTEST_BUNDLE_ID) OUT_DIR=dist/selftest scripts/bundle.sh
-	dist/selftest/Syrtis.app/Contents/MacOS/Syrtis --selftest -AppleLanguages "(en)"
+	dist/selftest/TokenBar.app/Contents/MacOS/TokenBar --selftest -AppleLanguages "(en)"
 
 clean:
 	cargo clean
 	swift package clean
 
-bundle: rust
+# scripts/bundle.sh uses the same relink guards even when invoked directly by CI.
+release: rust
 	@$(call relink_if_stale,release)
 	@$(call rebuild_if_header_stale,release)
 	swift build --build-system native -c release
+
+bundle:
 	scripts/bundle.sh
 
 # SwiftPM does not track the Rust staticlib as a dependency: with no Swift
 # source changes it reuses the cached executable and silently ships stale
 # Rust code. Drop the executable whenever the staticlib is newer.
 define relink_if_stale
-	if [ target/release/libtb_core_ffi.a -nt .build/$(1)/Syrtis ]; then \
-		rm -f .build/$(1)/Syrtis; \
+	if [ target/release/libtb_core_ffi.a -nt .build/$(1)/TokenBar ]; then \
+		rm -f .build/$(1)/TokenBar; \
 	fi
 endef
 
@@ -117,9 +70,9 @@ endef
 # recompiles the importing target at all, so the old object keeps the old call
 # and links fine. Drop the importing targets' build products too.
 define rebuild_if_header_stale
-	if [ Sources/CTB/include/ctb.h -nt .build/$(1)/Syrtis ]; then \
+	if [ Sources/CTB/include/ctb.h -nt .build/$(1)/TokenBar ]; then \
 		rm -rf .build/*/$(1)/ModuleCache .build/*/$(1)/TokenBarCore.build \
-			.build/*/$(1)/Syrtis.build .build/$(1)/Syrtis; \
+			.build/*/$(1)/TokenBar.build .build/$(1)/TokenBar; \
 	fi
 endef
 
@@ -128,5 +81,5 @@ endef
 # them next to the binary is what makes a dev run show the same strings the
 # .app does. `scripts/bundle.sh` installs the same .lproj into the real app.
 define sync_localizations
-	cp -R Sources/Syrtis/Resources/Localizations/*.lproj .build/$(1)/
+	cp -R Sources/TokenBar/Resources/Localizations/*.lproj .build/$(1)/
 endef

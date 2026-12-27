@@ -75,13 +75,13 @@ mod tests {
             ])
             .env_clear()
             .env("HOME", root)
-            .env("SYRTIS_CONFIG_DIR", root.join("config"))
+            .env("TOKENBAR_CONFIG_DIR", root.join("config"))
             .env("TOKSCALE_CONFIG_DIR", root.join("config"))
             .env("TOKSCALE_PRICING_CACHE_ONLY", "1")
             .env("XDG_CONFIG_HOME", root.join("xdg-config"))
             .env("XDG_DATA_HOME", root.join("xdg-data"))
-            .env("SYRTIS_DURABLE_CHILD_TOKENS", tokens.to_string())
-            .env("SYRTIS_DURABLE_CHILD_MESSAGES", messages.to_string())
+            .env("TOKENBAR_DURABLE_CHILD_TOKENS", tokens.to_string())
+            .env("TOKENBAR_DURABLE_CHILD_MESSAGES", messages.to_string())
             .env("TZ", "UTC")
             .output()
             .unwrap();
@@ -95,10 +95,10 @@ mod tests {
 
     #[test]
     fn collected_usage_survives_source_loss_and_restart() {
-        if let Ok(tokens) = std::env::var("SYRTIS_DURABLE_CHILD_TOKENS") {
+        if let Ok(tokens) = std::env::var("TOKENBAR_DURABLE_CHILD_TOKENS") {
             assert_reports(
                 tokens.parse().unwrap(),
-                std::env::var("SYRTIS_DURABLE_CHILD_MESSAGES")
+                std::env::var("TOKENBAR_DURABLE_CHILD_MESSAGES")
                     .unwrap()
                     .parse()
                     .unwrap(),

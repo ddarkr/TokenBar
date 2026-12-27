@@ -3,16 +3,16 @@ status: active
 id: kb-index
 kind: index
 scope: repository
-read_when: before any Syrtis task or handoff
-last_verified: 2026-10-12
-sources: ["README.md", "CONTRIBUTING.md", "AGENTS.md", "Makefile", "Package.swift", ".github/workflows/ci.yml", ".github/workflows/ci-release.yml", ".github/workflows/pages.yml", ".github/workflows/release.yml", ".github/workflows/update-install-count.yml"]
+read_when: before any TokenBar task or handoff
+last_verified: 2026-12-27
+sources: ["README.md", "CONTRIBUTING.md", "AGENTS.md", "Makefile", "Package.swift", ".github/workflows/ci.yml", ".github/workflows/ci-release.yml", ".github/workflows/release.yml"]
 ---
 
-# Syrtis project knowledge
+# TokenBar project knowledge
 
 ## 文件目的
 
-這份索引是 Syrtis 的 canonical project knowledge entry point。它把架構、工作流程、驗證、Syrtis-owned Rust engine、永久使用量、發版、溝通、目前狀態與歷史決策分開保存，讓人類維護者與不同 coding client 都能從同一份 project-owned source 接手。
+這份索引是 TokenBar 的 canonical project knowledge entry point。它把架構、工作流程、驗證、TokenBar-owned Rust engine、永久使用量、發版、溝通、目前狀態與歷史決策分開保存，讓人類維護者與不同 coding client 都能從同一份 project-owned source 接手。
 
 公開 contributor 從 [`CONTRIBUTING.md`](../../CONTRIBUTING.md) 進入；該文件負責 onboarding、穩定 guardrail 與任務路由，技術與流程事實仍由本 knowledge tree 擁有。
 
@@ -38,9 +38,9 @@ sources: ["README.md", "CONTRIBUTING.md", "AGENTS.md", "Makefile", "Package.swif
 | 測試、fixture、cache、跨語言契約 | [`verification.md`](verification.md) | [`architecture.md`](architecture.md) |
 | 效能／正確性 before-after 量測、對拍 oracle | [`measurement.md`](measurement.md) | [`history/dashboard-load-performance.md`](history/dashboard-load-performance.md) |
 | Provider quota pace／historical calculation | [`plans/provider-quota-pace.md`](plans/provider-quota-pace.md) | [`plans/codex-historical-pace-v2.md`](plans/codex-historical-pace-v2.md)、[`architecture.md`](architecture.md)、[`verification.md`](verification.md) |
-| Syrtis engine、永久使用量或 upstream-derived parser | [`architecture.md`](architecture.md) | [`vendor-tokscale.md`](vendor-tokscale.md)、[`verification.md`](verification.md) |
+| TokenBar engine、永久使用量或 upstream-derived parser | [`architecture.md`](architecture.md) | [`vendor-tokscale.md`](vendor-tokscale.md)、[`verification.md`](verification.md) |
 | Settings、dashboard、lens、card、typography、glass、motion | [`design.md`](design.md) | [`architecture.md`](architecture.md)、[`verification.md`](verification.md) |
-| Sparkle、appcast、Homebrew、Pages | [`release.md`](release.md) | [`workflow.md`](workflow.md) |
+| GitHub Releases、簽署與公證 | [`release.md`](release.md) | [`workflow.md`](workflow.md) |
 | 維護期優先順序 | [`current-state.md`](current-state.md) | [`history/README.md`](history/README.md) |
 | 歷史根因或已 parked 調查 | [`history/README.md`](history/README.md) | 對應的 history 文件 |
 | 穩定設計 rationale | [`decisions/0001-canonical-knowledge-base.md`](decisions/0001-canonical-knowledge-base.md)、[`decisions/0002-streaming-and-preaggregation.md`](decisions/0002-streaming-and-preaggregation.md)、[`decisions/0003-selective-upstream-alignment.md`](decisions/0003-selective-upstream-alignment.md) | `decisions/` 中對應文件 |
@@ -53,8 +53,7 @@ AGENTS.md
 CLAUDE.md
 CONTRIBUTING.md
 vendor/AGENTS.md
-crates/syrtis_core/AGENTS.md
-landing/AGENTS.md
+crates/tokenbar_core/AGENTS.md
 docs/knowledge/
 ├── README.md
 ├── architecture.md
@@ -88,10 +87,10 @@ docs/knowledge/
 
 | Source | Authority |
 |---|---|
-| [`crates/syrtis_core`](../../crates/syrtis_core) | Syrtis-owned parsing, durable usage, source synchronization, pricing, and report implementation |
-| Inherited [`UPSTREAM.md`](../../crates/syrtis_core/UPSTREAM.md) | Historical upstream baseline, selected adaptations, and patch provenance; not an engine pin or publication gate |
+| [`crates/tokenbar_core`](../../crates/tokenbar_core) | TokenBar-owned parsing, durable usage, source synchronization, pricing, and report implementation |
+| Inherited [`UPSTREAM.md`](../../crates/tokenbar_core/UPSTREAM.md) | Historical upstream baseline, selected adaptations, and patch provenance; not an engine pin or publication gate |
 | `vendor/README.md` | Historical shared-engine dependency and the source ownership cutover |
-| `.github/workflows/*.yml` | Runtime CI, Pages, release, and install-count gates |
+| `.github/workflows/*.yml` | Runtime CI, signing, notarization, and GitHub Release gates |
 | `Makefile` | Local build order and stale Rust static-library relink guard |
 | `Package.swift` | SwiftPM targets and linker contract |
 | `README.md` | Product-facing description and install path |

@@ -207,7 +207,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(syrtis_core::get_window_usage(
+            .block_on(tokenbar_core::get_window_usage(
                 options,
                 WINDOW_FROM,
                 WINDOW_UNTIL,
@@ -288,7 +288,7 @@ mod tests {
         // `work-d/sub` belongs to neither window, and that is the intended
         // answer rather than a leak in the other direction. It is a config
         // directory of its own, discovered through a `.cc-mirror` variant and
-        // never configured in Syrtis, so it is not the primary's usage and
+        // never configured in TokenBar, so it is not the primary's usage and
         // not D's — it is a third account nobody registered. Today it silently
         // inflates the primary's window; counting it for no quota is the honest
         // result, because there is no quota reading to divide it against.
@@ -584,10 +584,10 @@ mod tests {
         let context = crate::LocalSourceContext::for_home(fixture.home.clone());
         for account in [&fixture.d, &fixture.e] {
             let dir = account.display().to_string();
-            let before = syrtis_core::ReportOptions {
+            let before = tokenbar_core::ReportOptions {
                 home_dir: Some(dir.clone()),
                 use_env_roots: false,
-                scanner_settings: syrtis_core::scanner::ScannerSettings {
+                scanner_settings: tokenbar_core::scanner::ScannerSettings {
                     extra_scan_paths: BTreeMap::from([(
                         CLAUDE.to_string(),
                         registered_roots_under(&dir),
@@ -601,7 +601,7 @@ mod tests {
                 .build()
                 .unwrap();
             let old = runtime
-                .block_on(syrtis_core::get_window_usage(
+                .block_on(tokenbar_core::get_window_usage(
                     before,
                     WINDOW_FROM,
                     WINDOW_UNTIL,
@@ -770,30 +770,30 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let options = syrtis_core::LocalParseOptions {
+        let options = tokenbar_core::LocalParseOptions {
             home_dir: Some(dir.path().display().to_string()),
             use_env_roots: false,
             clients: Some(vec!["opencode".into()]),
-            scanner_settings: syrtis_core::scanner::ScannerSettings {
+            scanner_settings: tokenbar_core::scanner::ScannerSettings {
                 opencode_db_paths: vec![db_path],
                 ..Default::default()
             },
             ..Default::default()
         };
-        let context = syrtis_core::ResolvedLocalSourceContext::capture(
+        let context = tokenbar_core::ResolvedLocalSourceContext::capture(
             Some(dir.path().to_path_buf()),
             false,
             options.scanner_settings.clone(),
         )
         .unwrap();
-        let snapshot = syrtis_core::synchronize_local_usage(
+        let snapshot = tokenbar_core::synchronize_local_usage(
             &context,
             options,
-            syrtis_core::LocalUsageSelection::LocalClients,
+            tokenbar_core::LocalUsageSelection::LocalClients,
         )
         .unwrap();
         let mut undated_count = 0u32;
-        syrtis_core::visit_local_usage_snapshot(
+        tokenbar_core::visit_local_usage_snapshot(
             &snapshot,
             LocalUsageQuery {
                 until_ms: Some(1),
@@ -1011,7 +1011,7 @@ mod tests {
             "provider",
             "session",
             1000,
-            syrtis_core::TokenBreakdown {
+            tokenbar_core::TokenBreakdown {
                 input: i64::MAX,
                 output: 1,
                 cache_read: 1,
@@ -1059,7 +1059,7 @@ mod tests {
             "provider",
             "session",
             1001,
-            syrtis_core::TokenBreakdown {
+            tokenbar_core::TokenBreakdown {
                 input: i64::MIN,
                 ..Default::default()
             },
@@ -1144,11 +1144,11 @@ mod tests {
         reset_registries();
     }
 
-    fn fixture_pricing(rate: f64) -> Arc<syrtis_core::pricing::PricingService> {
-        Arc::new(syrtis_core::pricing::PricingService::new(
+    fn fixture_pricing(rate: f64) -> Arc<tokenbar_core::pricing::PricingService> {
+        Arc::new(tokenbar_core::pricing::PricingService::new(
             std::collections::HashMap::from([(
                 "fixture-model".into(),
-                syrtis_core::pricing::ModelPricing {
+                tokenbar_core::pricing::ModelPricing {
                     input_cost_per_token: Some(rate),
                     output_cost_per_token: Some(0.0),
                     cache_creation_input_token_cost: Some(0.0),
@@ -1233,10 +1233,10 @@ mod tests {
         let _guards = lock_registries();
         reset_registries();
         let (dir, mut large) = disk_fixture(&[]);
-        let huge_catalog = Arc::new(syrtis_core::pricing::PricingService::new(
+        let huge_catalog = Arc::new(tokenbar_core::pricing::PricingService::new(
             std::collections::HashMap::from([(
                 "x".repeat(MAX_LEASE_BYTES),
-                syrtis_core::pricing::ModelPricing::default(),
+                tokenbar_core::pricing::ModelPricing::default(),
             )]),
             std::collections::HashMap::new(),
         ));
@@ -1288,26 +1288,26 @@ mod tests {
         let original = fixture_fold(request(&PRIMARY, 1000, 2000), &lease);
         let db_path = dir.path().join("opencode.db");
         std::fs::write(&db_path, b"not a SQLite database").unwrap();
-        let options = syrtis_core::LocalParseOptions {
+        let options = tokenbar_core::LocalParseOptions {
             home_dir: Some(dir.path().display().to_string()),
             use_env_roots: false,
             clients: Some(vec!["opencode".into()]),
-            scanner_settings: syrtis_core::scanner::ScannerSettings {
+            scanner_settings: tokenbar_core::scanner::ScannerSettings {
                 opencode_db_paths: vec![db_path],
                 ..Default::default()
             },
             ..Default::default()
         };
-        let context = syrtis_core::ResolvedLocalSourceContext::capture(
+        let context = tokenbar_core::ResolvedLocalSourceContext::capture(
             Some(dir.path().to_path_buf()),
             false,
             options.scanner_settings.clone(),
         )
         .unwrap();
-        assert!(syrtis_core::synchronize_local_usage(
+        assert!(tokenbar_core::synchronize_local_usage(
             &context,
             options,
-            syrtis_core::LocalUsageSelection::LocalClients
+            tokenbar_core::LocalUsageSelection::LocalClients
         )
         .is_err());
         let retained = fixture_fold(request(&PRIMARY, 1000, 2000), &lease);
@@ -1376,8 +1376,8 @@ mod tests {
             sqlite_row("b", 2000, "fixture-b", "openai", [20, 0, 0, 0, 0], 0.0),
         ]);
         let mut expected = [
-            syrtis_core::canonical_model_id("fixture-a"),
-            syrtis_core::canonical_model_id("fixture-b"),
+            tokenbar_core::canonical_model_id("fixture-a"),
+            tokenbar_core::canonical_model_id("fixture-b"),
         ];
         expected.sort();
         CATALOG_SCANS.store(0, Ordering::Relaxed);
@@ -1450,18 +1450,18 @@ mod tests {
             query(&context, &catalog_request(&PRIMARY, "new-cat", 1000, 2000)).unwrap();
         assert_eq!(
             catalog_of(&old_answer),
-            [syrtis_core::canonical_model_id("fixture-a")]
+            [tokenbar_core::canonical_model_id("fixture-a")]
         );
         assert_eq!(
             catalog_of(&new_answer),
-            [syrtis_core::canonical_model_id("fixture-b")]
+            [tokenbar_core::canonical_model_id("fixture-b")]
         );
         assert_eq!(CATALOG_SCANS.load(Ordering::Relaxed), 2);
         // A new snapshot never refreshes the old token's pinned catalog.
         let again = query(&context, &catalog_request(&PRIMARY, "old-cat", 1000, 2000)).unwrap();
         assert_eq!(
             catalog_of(&again),
-            [syrtis_core::canonical_model_id("fixture-a")]
+            [tokenbar_core::canonical_model_id("fixture-a")]
         );
         assert_eq!(CATALOG_SCANS.load(Ordering::Relaxed), 2);
         let other = Some("elsewhere".to_string());
@@ -1557,11 +1557,11 @@ mod tests {
             0.0,
         )]);
         lease.pricing = Some(fixture_pricing(1.0));
-        let expected = [syrtis_core::canonical_model_id(&model)];
+        let expected = [tokenbar_core::canonical_model_id(&model)];
         // Measure admitted bytes with the identical construction fold uses, so
         // capacities (not just lens) match the boundary exactly.
         let mut models = BTreeSet::new();
-        syrtis_core::visit_local_usage_snapshot(
+        tokenbar_core::visit_local_usage_snapshot(
             &lease.snapshot,
             LocalUsageQuery {
                 hydrate_opencode_aliases: false,
@@ -1569,7 +1569,7 @@ mod tests {
             },
             &|row| account_client_passes(&lease.account, row),
             &mut |row| {
-                models.insert(syrtis_core::canonical_model_id(&row.model_id));
+                models.insert(tokenbar_core::canonical_model_id(&row.model_id));
             },
         )
         .unwrap();
@@ -1625,7 +1625,7 @@ mod tests {
         let _ = pricing.calculate_cost_with_provider(
             "growth-probe-z",
             None,
-            &syrtis_core::TokenBreakdown::default(),
+            &tokenbar_core::TokenBreakdown::default(),
         );
         let growth = pricing.retained_bytes().saturating_sub(before_growth);
         assert!(growth > 0, "single probe must grow the lookup cache");

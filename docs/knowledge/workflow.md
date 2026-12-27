@@ -4,7 +4,7 @@ id: kb-workflow
 kind: canonical
 scope: repository
 read_when: creating a branch, reviewing a change, touching external contributions, or preparing integration
-last_verified: 2026-09-27
+last_verified: 2026-12-27
 sources: ["AGENTS.md", ".github/workflows/ci.yml", ".github/workflows/ci-release.yml", ".github/workflows/release.yml", "vendor/README.md", "public GitHub contribution history"]
 ---
 
@@ -12,7 +12,7 @@ sources: ["AGENTS.md", ".github/workflows/ci.yml", ".github/workflows/ci-release
 
 ## 文件目的
 
-這份文件定義 Syrtis 的 worktree、branch、review、checkpoint、外部貢獻與 integration 邊界。它把「可以實作」與「可以改變遠端或主線狀態」分開，讓每次 handoff 都保留可審查證據。
+這份文件定義 TokenBar 的 worktree、branch、review、checkpoint、外部貢獻與 integration 邊界。它把「可以實作」與「可以改變遠端或主線狀態」分開，讓每次 handoff 都保留可審查證據。
 
 ## 目錄
 
@@ -45,7 +45,7 @@ flowchart LR
 
 | 規則 | 做法 |
 |---|---|
-| Branch naming | 使用 `<type>/<kebab-summary>`，`type` 是這條分支主要 concern 的 Conventional Commit 前綴——也就是 PR 標題會帶的那個（`feat`、`fix`、`docs`、`chore`、`refactor`、`test`、`ci`、`build`、`perf`，或這個 repo 的 commit 已在用的其他前綴，清單不封閉），例如 `fix/registry-sleep-cancellation` 或 `docs/knowledge-base`；分支上的輔助 commit 可以用別的 type；Syrtis-Windows 與 tokscale-core 同一條規則。既有的 `<type>-<summary>` 分支不改名。 |
+| Branch naming | 使用 `<type>/<kebab-summary>`，`type` 是這條分支主要 concern 的 Conventional Commit 前綴——也就是 PR 標題會帶的那個（`feat`、`fix`、`docs`、`chore`、`refactor`、`test`、`ci`、`build`、`perf`，或這個 repo 的 commit 已在用的其他前綴，清單不封閉），例如 `fix/registry-sleep-cancellation` 或 `docs/knowledge-base`；分支上的輔助 commit 可以用別的 type。既有的 `<type>-<summary>` 分支不改名。 |
 | Worktree | 需要隔離 dirty checkout 時使用獨立 worktree；不要以 stash、reset 或切 branch 方式碰使用者未提交的主 checkout。 |
 | Commit scope | 讓每個 commit 對應單一可審查 concern；文件遷移可拆成 routing 與 canonical knowledge 兩個批次。 |
 | Commit subject | 使用 `type(scope): imperative subject`；不把協作者署名要求當成 commit convention。 |
@@ -82,7 +82,7 @@ flowchart LR
 | Push branch | 等待 | 使用者明確說可以 push |
 | 開 PR | 等待 | 使用者明確說可以開 PR |
 | Merge 或 fast-forward main | 等待 | 使用者明確說可以 merge |
-| Tag、release、改 appcast/cask | 等待 | 使用者明確要求該次發版或修正 |
+| Tag、release、改 Release 內容或附件 | 等待 | 使用者明確要求該次發版或修正 |
 | 修改 dirty main checkout | 禁止 | 本任務不接受；另行取得明確授權後才可評估 |
 
 > **授權邊界：** 綠燈不是授權。完成驗證後停止在回報點，讓使用者決定是否整合。

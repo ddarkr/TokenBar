@@ -4,7 +4,7 @@ id: kb-migration-ledger
 kind: ledger
 scope: repository
 read_when: auditing knowledge coverage, adding a memory/plan source, or deciding what stays private
-last_verified: 2026-09-15
+last_verified: 2026-12-27
 sources: ["memory index", "project memory set", "plan set", "sanitized local guidance source", "sanitized local visual-experiment source"]
 source_total: 58
 memory_count: 37
@@ -76,10 +76,10 @@ boundary_counts: {memory: 37, plan: 19, local: 2}
 | `SRC-019` | memory | tokscale sync history and selective alignment lessons | active | repo-public | summarize | `vendor-tokscale.md`, `plans/tokscale-alignment.md`, `decisions/0003-selective-upstream-alignment.md` / engine `UPSTREAM.md`, consumer pin, and issue #45 | Current schema, selective boundary, and upstream bookkeeping checked against the reviewed shared-engine commit |
 | `SRC-020` | memory | Branch naming and PR authorization workflow | active | repo-public | summarize | `workflow.md`, `AGENTS.md` / canonical workflow | Branch rule changed to `<type>/<kebab-summary>` on 2026-09-15 to match public contribution history (25 of the 40 most recently merged branches were slash-form, 15 dash-form); authorization rules unchanged |
 | `SRC-021` | memory | Traditional Chinese punctuation and bilingual layout | active | repo-public | summarize | `communication.md`, `docs/knowledge/README.md` / canonical style contract | Chinese punctuation and bilingual separator rules reviewed in new docs |
-| `SRC-022` | memory | Sparkle multi-item appcast correction | historical | repo-public | summarize | `release.md`, `history/release-and-ui-incidents.md` / release script and appcast | Multi-item, channel, and preservation semantics checked against release source |
+| `SRC-022` | memory | Former multi-item update feed correction | historical | repo-public | summarize | `history/release-and-ui-incidents.md` | Historical channel and item-preservation incident, not a current delivery requirement |
 | `SRC-023` | memory | Agent icon audit and shipped correction | historical | repo-public | summarize | `history/release-and-ui-incidents.md` / current resources and public release history | Official-asset and renderer-support lessons retained without private asset URLs or scratchpad details |
-| `SRC-024` | memory | Retired beta bridge bundle-identity incident | historical | repo-public | summarize | `release.md`, `history/release-and-ui-incidents.md` / `BetaMigration.swift` and release workflow | Bundle-selection root cause and Switch path verified against current source |
-| `SRC-025` | memory | Homebrew tap rename decision | parked | repo-public | park | `release.md`, `current-state.md` / public tap and release workflow | Current tap naming and deferred migration boundary kept without operational secrets |
+| `SRC-024` | memory | Retired beta bridge bundle-identity incident | historical | repo-public | summarize | `history/release-and-ui-incidents.md` | Bundle-selection root cause retained as history; only preference import remains |
+| `SRC-025` | memory | Former package tap rename decision | historical | repo-public | retired | `release.md` | GitHub Releases superseded the former tap and its naming decision |
 | `SRC-026` | memory | Zero-action UX principle | active | repo-public | summarize | `release.md` / canonical delivery rules | Principle retained without user identity or private environment |
 | `SRC-027` | memory | Shipped outcome with retained private implementation details | historical | project-private | split | `history/release-and-ui-incidents.md`, `current-state.md` / private retention | Public conclusion is split into canonical docs; private implementation mechanics remain outside tracked docs |
 | `SRC-028` | memory | Private follow-up notes | parked | user-private | retain-private | `migration-ledger.md#private-retention` / private retention | Private follow-up content excluded |
@@ -111,7 +111,7 @@ boundary_counts: {memory: 37, plan: 19, local: 2}
 | `SRC-054` | plan | v4.0.7 to v4.0.10 assessment | superseded | repo-public | supersede | `plans/tokscale-alignment.md`, `decisions/0003-selective-upstream-alignment.md` / current rolling plan | Supersession checked against current public alignment status |
 | `SRC-055` | plan | Canonical knowledge-base implementation plan | active | repo-public | summarize | `decisions/0001-canonical-knowledge-base.md`, `docs/knowledge/README.md` / current tracked tree | Required file set and task boundary reconciled with this worktree |
 | `SRC-056` | plan | Deferred private decision | parked | project-private | park | `migration-ledger.md#private-retention` / private retention | Only the private lifecycle classification is retained |
-| `SRC-057` | local | Private local guidance | active | project-private | split | `AGENTS.md`, `CLAUDE.md`, `vendor/AGENTS.md`, `landing/AGENTS.md`, `docs/knowledge/README.md`, `docs/knowledge/workflow.md` / private retention | Public facts are mapped to canonical adapters and knowledge docs; private local guidance remains outside the repository |
+| `SRC-057` | local | Private local guidance | active | project-private | split | `AGENTS.md`, `CLAUDE.md`, `vendor/AGENTS.md`, `crates/tokenbar_core/AGENTS.md`, `docs/knowledge/README.md`, `docs/knowledge/workflow.md` / private retention | Public facts are mapped to canonical adapters and knowledge docs; private local guidance remains outside the repository |
 | `SRC-058` | local | Private visual experiment | parked | project-private | summarize | `history/liquid-glass-experiments.md` / canonical history | Durable findings were fully migrated to canonical history; the source may be removed after validation; private and transient artifacts were not added to the repository |
 
 ## Private retention
@@ -122,7 +122,7 @@ A future client may import private material through a local `.agent-local/` over
 
 ## Other-project sources
 
-Rows marked `other-project` are retained only to prove that sources outside Syrtis were classified and excluded. They identify no project, product, domain, infrastructure type, toolchain, or work item; lifecycle remains in the status and treatment fields, while all source content stays outside this repository.
+Rows marked `other-project` are retained only to prove that sources outside TokenBar were classified and excluded. They identify no project, product, domain, infrastructure type, toolchain, or work item; lifecycle remains in the status and treatment fields, while all source content stays outside this repository.
 
 ## No-gaps verification
 
@@ -134,5 +134,5 @@ Rows marked `other-project` are retained only to prove that sources outside Syrt
 | Duplicate handling | One row for the upstream-report plan and one row for the project-private follow-up; subjects are split in treatment, not duplicated as sources |
 | Destination coverage | Every row has a non-empty canonical destination or an explicit private/other-project retention section |
 | Privacy scan | No source filename, absolute local path, credential value/location, private environment, machine-specific tooling, or unpublished material is copied |
-| Source hierarchy | Exact shared-engine alignment facts remain in the engine `UPSTREAM.md`; Syrtis's reviewed pin remains in `vendor/README.md`; runtime gates remain in workflow YAML; this ledger records migration treatment only |
+| Source hierarchy | Exact shared-engine alignment facts remain in the engine `UPSTREAM.md`; former engine ownership is documented in `vendor/README.md`; runtime gates remain in workflow YAML; this ledger records migration treatment only |
 | Validator boundary | The tracked validator checks the exact ledger structure; 58-source reconciliation remains a local external audit |

@@ -1,13 +1,9 @@
 name: CI
 
-# The app build/test pipeline. Skips landing-only changes — those have their
-# own pages.yml deploy and don't touch the Rust/Swift app.
 on:
   push:
     branches: [main]
-    paths-ignore: ['landing/**']
   pull_request:
-    paths-ignore: ['landing/**']
 
 # A new push to a PR branch makes its previous run's result moot, so that run is
 # cancelled rather than left holding an xcode-27 runner. Pushes to main key on
@@ -30,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # The engine is owned source under crates/syrtis_core, so there is no
+      # The engine is owned source under crates/tokenbar_core, so there is no
       # engine submodule to unshallow. The history fetch below still matters:
       # the last_verified gate reads this repository's own history, which a
       # depth-1 checkout does not hold.
@@ -49,45 +45,16 @@ jobs:
           python3 scripts/check_knowledge.py --self-test
           python3 scripts/check_knowledge.py
 
-      # Guards the misfire that reached the tag three times: notes are bound to
-      # the tag by filename, so a release cannot inherit the previous version's
-      # text. Build-independent, so it runs before the toolchain.
-      - name: Release notes contract
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
+      - name: Test the release CI gate
+        run: scripts/check_ci_gate_test.sh
 
-          # A tag with no notes file must fail, not fall back.
-          if GITHUB_REF_NAME=v0.0.0-absent scripts/release_notes.sh >/dev/null 2>&1; then
-            echo "::error::release_notes.sh accepted a tag with no notes file"
-            exit 1
-          fi
-
-          # Every committed pair must agree on its figures. The plain-text notes
-          # reach the Sparkle dialog and the markdown reaches the release page;
-          # a reader comparing the two should not find different numbers.
-          shopt -s nullglob
-          for f in release-notes/*.txt; do
-            python3 scripts/check_release_notes.py "$(basename "$f" .txt)"
-          done
-
-          # The appcast renderer's escaping, run against the shipping file
-          # rather than a copy of it: literal <, &, >, an escaped &lt; and ]]>.
-          scripts/render_notes_html.sh --self-test
-
-          # The tag gate release.yml runs before its build job, against a
-          # fake `gh`: a regression here would otherwise surface only when a
-          # real tag is refused or, worse, let through.
-          scripts/check_ci_gate_test.sh
-
-      # A PR that only changes prose needs the knowledge and release-notes
-      # checks above, not a 5-minute app build. Everything below is skipped for
+      # A prose-only PR needs the knowledge and CI gate checks above, not
+      # a 5-minute app build. Everything below is skipped for
       # it, so the `build` check still ends green or red rather than disappearing
       # (a missing check reads as "nothing pending" to a merge loop).
       #
       # Fail-closed: only a pull_request can be docs-only, the diff must list at
-      # least one file, and every file must be under docs/ or release-notes/ or
+      # least one file, and every file must be under docs/ or
       # be a Markdown file at the repository root. Anything else, including a
       # diff that cannot be computed, runs the full build. A push to main never
       # takes this path. --no-renames lists both sides of a move, so moving a
@@ -101,7 +68,7 @@ jobs:
           set -uo pipefail
           docs_only=false
           if files=$(git diff --no-renames --name-only "$BASE" HEAD) && [ -n "$files" ]; then
-            if ! grep -vqE '^(docs/|release-notes/|[^/]+\.md$)' <<<"$files"; then
+            if ! grep -vqE '^(docs/|[^/]+\.md$)' <<<"$files"; then
               docs_only=true
             fi
           fi
@@ -122,7 +89,7 @@ jobs:
       #
       # Key inputs: the root manifest (it carries [profile.release]), the lock
       # file, the toolchain pin, both workspace crates (the engine is owned
-      # source under crates/syrtis_core, already covered by `crates/**`),
+      # source under crates/tokenbar_core, already covered by `crates/**`),
       # .cargo/ (MACOSX_DEPLOYMENT_TARGET), this workflow (how cargo is
       # invoked), and the exact rustc, and the runner image version, which
       # carries the clang that compiles rusqlite's bundled C. Pushes never
@@ -201,7 +168,7 @@ jobs:
       # turn CI red before any change. What fails here is an error-level lint,
       # which includes Clippy's deny-by-default correctness group.
       #
-      # tb_core_ffi only: crates/syrtis_core declares `#![deny(clippy::all)]`
+      # tb_core_ffi only: crates/tokenbar_core declares `#![deny(clippy::all)]`
       # and the toolchain is pinned by rust-toolchain.toml, so an engine lint
       # trip is a same-repo defect, not a remote-sync surprise. The engine's
       # lints stay with the local gate (`cargo clippy --workspace
@@ -223,7 +190,7 @@ jobs:
       - name: Usage performance smoke
         if: steps.scope.outputs.docs_only != 'true' && (steps.rustlib-restore.outputs.cache-hit != 'true')
         timeout-minutes: 5
-        run: cargo test -p syrtis-core --release --locked --test performance -- --ignored --nocapture
+        run: cargo test -p tokenbar-core --release --locked --test performance -- --ignored --nocapture
 
       - name: Clippy
         if: steps.scope.outputs.docs_only != 'true' && (steps.rustlib-restore.outputs.cache-hit != 'true')
@@ -254,11 +221,11 @@ jobs:
         # Pace copy and Format's date output are localized, and several
         # assertions compare against the English text. Pin the language so the
         # result never depends on the runner's locale.
-        run: swift run --build-system native Syrtis --selftest -AppleLanguages "(en)"
+        run: swift run --build-system native TokenBar --selftest -AppleLanguages "(en)"
 
       - name: FFI smoke test
         if: steps.scope.outputs.docs_only != 'true'
-        run: swift run --build-system native Syrtis --smoke
+        run: swift run --build-system native TokenBar --smoke
 
       # Last, so only a main commit that passed every step above — build,
       # selftest and smoke test — can publish the library PRs will link. The
