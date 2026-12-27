@@ -1,105 +1,62 @@
-<h1 align="center">Syrtis</h1>
+<p align="center"><img src="docs/screenshots/icon.png" width="92" alt=""></p>
+<h1 align="center">TokenBar</h1>
+<p align="center">
+  <strong>An open-source macOS menu bar app for tracking AI coding usage.</strong><br>
+  <sub>macOS 14+ &nbsp;·&nbsp; Apple Silicon &nbsp;·&nbsp; MIT</sub>
+</p>
+<p align="center"><b>English</b> · <a href="README.ko.md">한국어</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <strong>AI token usage &amp; quota monitor for the macOS menu bar — native Swift, Liquid Glass.</strong>
+  <img src="docs/screenshots/dashboard.png" width="100%" alt="TokenBar showing model costs, Claude Code usage and a 3D activity chart with sample data">
 </p>
 
-<p align="center"><b>English</b> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.zh-CN.md">简体中文</a></p>
+TokenBar reads the session logs that **Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Gemini CLI** and other tools already save on your Mac. Put today’s tokens, estimated cost, live tokens per minute or remaining quota in the menu bar. The meter fills as your token rate climbs.
 
-<p align="center">
-  <img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Nanako0129/syrtis/badges/install-count.json&style=flat-square" alt="Total installs">
-  <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT Licence">
-  <img src="https://img.shields.io/badge/macOS-14%2B-black?style=flat-square&logo=apple" alt="macOS 14+">
-  <img src="https://img.shields.io/badge/Apple%20Silicon-arm64-success?style=flat-square" alt="Apple Silicon">
-  <img src="https://img.shields.io/badge/Swift-6.4%2B-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.4+">
-  <img src="https://img.shields.io/badge/Liquid%20Glass-macOS%2026-7c6cff?style=flat-square" alt="Liquid Glass">
-</p>
+## Inside the dashboard
 
-<br>
+Click the menu bar icon to see all your tools together, or pick one to narrow the view.
 
-**Syrtis** is a free, open-source macOS menu-bar app that reads the session logs your AI coding tools already write to disk and displays your tokens, costs, and subscription quotas. It supports 25+ tools—including Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Copilot, Kiro, and Antigravity—completely on-device, with no Dock icon, no telemetry, no user account, and no cloud sync.
+- **Usage** — Switch between a trend line, stacked bars, a heatmap and a 3D activity graph. Drill into a month, day or hour to find a spike.
+- **Quota** — Check when your allowance resets and compare the current pace with past sessions on supported subscriptions.
+- **Cost** — Rank models and agents by estimated spend, then inspect input, output and cache tokens.
 
-Until version 2.0, the app was called TokenBar on macOS; upgrading preserves your settings, history, and login item unchanged. A companion Windows tray version, also named [Syrtis](https://github.com/Nanako0129/Syrtis-Windows), is built on the same Rust core.
+<details>
+<summary><strong>View screenshots</strong> · Overview, Quota, Hourly, Agents and Settings</summary>
 
-<p align="center">
-  <img src="docs/screenshots/og-card.png" alt="Syrtis — where your tokens settle" width="800">
-</p>
-
-The menu-bar title displays today's token count, total cost, live tokens per minute, or remaining subscription quota—shown as signal bars, a progress ring, or a popsicle that melts as the window drains. The menu-bar cat spins faster the more tokens you burn, tracing back to [RunCat](https://kyome.io/runcat/) by Takuto Nakamura.
-
----
-
-## The dashboard
-
-Clicking the icon opens a Liquid Glass panel (a popover before macOS 27). A row of **app tabs** filters which agents to inspect, while a **view switch** breaks down that usage across eight lenses—Overview, Quota, Models, Monthly, Daily, Hourly, Stats, and Agents—alongside the full year of activity rendered as an orbitable 3D graph.
-
-<p align="center">
-  <img src="docs/screenshots/graph-3d.png" alt="Interactive 3D contribution graph" width="400">
-</p>
-
+<p align="center"><sub>All screenshots use sample data.</sub></p>
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/overview.png" alt="Overview" width="300"><br><sub><b>Overview</b> — the tightest limit, today, and the year at a glance</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/quota.png" alt="Quota view" width="300"><br><sub><b>Quota</b> — past windows and when the allowance goes</sub></td>
+    <td align="center" width="50%"><b>Overview</b><br>Today’s usage and tightest limits<br><br><img src="docs/screenshots/overview.png" width="340" alt="Usage trend and remaining quotas"></td>
+    <td align="center" width="50%"><b>Quota</b><br>Session and weekly resets<br><br><img src="docs/screenshots/quota.png" width="340" alt="Claude Code session quota over time"></td>
   </tr>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/models.png" alt="Models view" width="300"><br><sub><b>Models</b> — every model ranked by cost</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/monthly.png" alt="Monthly view" width="300"><br><sub><b>Monthly</b> — active months, with month drill-down</sub></td>
+    <td align="center"><b>Hourly</b><br>Token volume and cost by hour<br><br><img src="docs/screenshots/hourly.png" width="340" alt="Hourly usage timeline"></td>
+    <td align="center"><b>Agents</b><br>Messages, tokens and cost per agent<br><br><img src="docs/screenshots/agents.png" width="340" alt="Agent cost breakdown"></td>
   </tr>
-  <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/daily.png" alt="Daily view" width="300"><br><sub><b>Daily</b> — active days, with day drill-down</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/hourly.png" alt="Hourly view" width="300"><br><sub><b>Hourly</b> — when in the day you burn tokens</sub></td>
-  </tr>
-  <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/stats.png" alt="Stats view" width="300"><br><sub><b>Stats</b> — headline summary &amp; streaks</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/agents.png" alt="Agents view" width="300"><br><sub><b>Agents</b> — sub-agents ranked by cost</sub></td>
-  </tr>
-  <tr>
-    <td align="center" colspan="2"><img src="docs/screenshots/settings.png" alt="Settings" width="300"><br><sub><b>Settings</b> — menu-bar title, icon &amp; quota source</sub></td>
-  </tr>
+  <tr><td colspan="2" align="center"><b>Settings</b><br>Choose a menu bar title, icon and animation pace<br><br><img src="docs/screenshots/settings.png" width="760" alt="Menu bar settings with Meter selected"></td></tr>
 </table>
+</details>
 
-The dashboard also provides **OAuth quota cards** with pace projections, a live session trace, activity streaks, and keyboard control (⌘1–9 tabs, ⌘G chart toggle, ⌘, settings). If a background refresh fails, Syrtis never blanks a reading: the last known value stays until a fresh one lands.
+While the dashboard is open, press <kbd>⌘</kbd> + <kbd>1</kbd> for all tools, <kbd>⌘</kbd> + <kbd>2</kbd>–<kbd>9</kbd> to select a tool, or <kbd>⌘</kbd> + <kbd>G</kbd> to cycle charts in Overview.
 
-## Install
+## Install or update
 
-```sh
-brew install --cask nanako0129/tap/syrtis
-```
+**From a DMG:** Download the TokenBar disk image from this repository’s GitHub Releases when available. Open it and drag `TokenBar.app` into Applications.
 
-In-app updates arrive via Sparkle; betas ride an opt-in channel (Settings → "Receive beta updates"). Releases are signed with a Developer ID and notarized by Apple, so macOS opens them without a Gatekeeper warning. Each [GitHub Release](https://github.com/Nanako0129/syrtis/releases/latest) also carries a DMG for a drag-to-Applications install. Requires an Apple Silicon Mac on macOS 14+ (Liquid Glass needs macOS 26 and the glass panel macOS 27; earlier systems get a vibrancy fallback). Building from source needs Xcode 27. Still on macOS 11–13? The final Tauri build stays as [`tokenbar@legacy`](https://github.com/Nanako0129/TokenBar-Tauri).
-
-## How it works
-
-Rust owns the data: the Syrtis-owned [`crates/syrtis_core`](crates/syrtis_core) engine handles session parsing, usage storage, aggregation, and pricing; `crates/tb_core_ffi` adds quota fetching and exposes the C ABI. Both are ordinary source in this repository, with no separate engine checkout or publication step. Swift owns the rest: SwiftUI views, the `NSStatusItem` shell, Sparkle updates.
+**From source:** Install Xcode 27 and Rust, then run this from the repository root:
 
 ```sh
-make                        # cargo build --release, then swift build
-make run                    # build + launch Syrtis
-swift run Syrtis --smoke  # run the FFI smoke test
+make bundle
 ```
 
-The [project knowledge base](docs/knowledge/README.md) is the canonical guide to the Rust-to-Swift architecture, verification gates, engine ownership, release chain, and maintenance state.
+Copy `dist/TokenBar.app` into Applications. Updates are manual. Quit the previous app before installing; your settings and local usage history carry over.
 
-> Run `swift build` from the repo root — the linker's `-L target/release` path
-> in `Package.swift` is relative.
+## Data and network access
 
-## Support Syrtis
+TokenBar parses logs and stores usage history on your Mac. It can fetch model prices over the network and uses your signed-in account to query supported providers for live quotas. Cost estimates may differ from your bill.
 
-Syrtis is local-first and needs no Syrtis account, but maintaining trustworthy numbers across 25+ AI coding agents is a wide compatibility job. Parser changes cross Rust, FFI, Swift, and the Windows sibling; live quota cards require real OAuth or subscription accounts and provider APIs; releases cover native macOS behavior, Sparkle signing and appcasts, Homebrew, and legacy migration metadata.
+## License and credits
 
-Sponsorship helps cover test accounts, CI and release infrastructure, and the maintainer time required to keep readings accurate as upstream formats change. If Syrtis helps you understand where your AI budget goes, you can support its continued development on Patreon.
+[MIT License](LICENSE) · [Contributing](CONTRIBUTING.md) · [Developer documentation](docs/knowledge/README.md)
 
-[![Support Syrtis on Patreon](https://img.shields.io/badge/Support_on_Patreon-FF424D?style=for-the-badge&logo=patreon&logoColor=white)](https://www.patreon.com/cw/Nanako0129/membership)
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, change-specific guardrails, verification, and pull-request requirements.
-
-## Credits
-
-Syrtis is built on **[tokscale](https://github.com/junhoyeo/tokscale)** by Junho Yeo. Syrtis's owned [`syrtis-core`](crates/syrtis_core) engine derives from that core and the [tokscale-core fork](https://github.com/Nanako0129/tokscale-core), retaining their MIT attribution while handling session parsing, dedup, and pricing across 25+ agents. The tokscale interactive TUI is also the blueprint for the whole dashboard: the Overview, Models, Monthly, Daily, Hourly, Stats and Agents lenses and their `In · Out · CR · CW` column breakdown are modeled on it.
-
-The product line began as a fork of [tokcat](https://github.com/handlecusion/tokcat) by handlecusion—the original Tauri menu-bar monitor (itself built on tokscale). This native app is a ground-up Swift rewrite that carries no tokcat code, but the menu-bar form and the spinning-cat signature are theirs; the cat traces back to [RunCat](https://kyome.io/runcat/) by Takuto Nakamura. The quota-pace cards reference [CodexBar](https://github.com/steipete/CodexBar) by Peter Steinberger.
-
-All MIT. Licensed under [MIT](LICENSE).
+TokenBar builds on Nanako’s native macOS rewrite of a fork of handlecusion’s tokcat. The Rust engine derives from Junho Yeo’s tokscale and Nanako’s tokscale-core fork. The menu bar cat and quota projections draw inspiration from Takuto Nakamura’s RunCat and Peter Steinberger’s CodexBar, respectively.

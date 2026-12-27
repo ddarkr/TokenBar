@@ -1,105 +1,62 @@
-<h1 align="center">Syrtis</h1>
+<p align="center"><img src="docs/screenshots/icon.png" width="92" alt=""></p>
+<h1 align="center">TokenBar</h1>
+<p align="center">
+  <strong>在 macOS 選單列查看 AI 程式開發用量的開放原始碼 App。</strong><br>
+  <sub>macOS 14+ &nbsp;·&nbsp; Apple 晶片 &nbsp;·&nbsp; MIT</sub>
+</p>
+<p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a> · <b>繁體中文</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <strong>macOS 選單列 AI token 用量與額度監控工具 — 原生 Swift、Liquid Glass 設計。</strong>
+  <img src="docs/screenshots/dashboard.png" width="100%" alt="TokenBar 的模型費用、Claude Code 用量與 3D 活動圖（範例資料）">
 </p>
 
-<p align="center"><a href="README.md">English</a> · <b>繁體中文</b> · <a href="README.zh-CN.md">简体中文</a></p>
+TokenBar 讀取 **Claude Code**、**Codex**、**Cursor**、**OpenCode**、**Gemini CLI** 等工具已儲存在 Mac 上的工作階段紀錄。選單列可以顯示今天的 token 用量、預估費用、即時每分鐘 token 數或剩餘訂閱額度。每分鐘用掉的 token 越多，速率計的長條就越高。
 
-<p align="center">
-  <img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Nanako0129/syrtis/badges/install-count.json&style=flat-square" alt="Total installs">
-  <img src="https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square" alt="MIT Licence">
-  <img src="https://img.shields.io/badge/macOS-14%2B-black?style=flat-square&logo=apple" alt="macOS 14+">
-  <img src="https://img.shields.io/badge/Apple%20Silicon-arm64-success?style=flat-square" alt="Apple Silicon">
-  <img src="https://img.shields.io/badge/Swift-6.4%2B-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.4+">
-  <img src="https://img.shields.io/badge/Liquid%20Glass-macOS%2026-7c6cff?style=flat-square" alt="Liquid Glass">
-</p>
+## 用量面板
 
-<br>
+點一下選單列圖示，查看所有工具的合計用量，也可以只看其中一個工具。
 
-**Syrtis** 是一款免費、MIT 授權且開源的 macOS 選單列軟體，直接讀取電腦上 AI 寫程式工具既有的工作階段紀錄，計算累積的 token、花費與訂閱額度。支援超過 25 款工具——包含 Claude Code、Codex、Cursor、OpenCode、Gemini CLI、Copilot、Kiro 與 Antigravity——全程於本機解析，無 Dock 圖示、不收集遙測資料、無需註冊帳號，亦不同步至雲端。
+- **用量趨勢** — 在折線圖、堆疊長條圖、熱圖和 3D 活動圖之間切換，依月、日或小時找出用量高峰。
+- **訂閱額度** — 查看額度重設時間。如果訂閱方案支援，還能比較目前與過去的額度消耗速度。
+- **費用明細** — 依預估費用查看模型和代理程式排名，了解輸入、輸出和快取各用了多少 token。
 
-在 2.0 版本之前，本軟體在 macOS 上名為 TokenBar；升級至 2.0 版會完整保留原有的偏好設定、歷史紀錄與開機啟動項目。另外也提供採用相同 Rust 核心打造的 Windows 系統匣版本 [Syrtis](https://github.com/Nanako0129/Syrtis-Windows)。
+<details>
+<summary><strong>查看截圖</strong> · 總覽、額度、每小時用量、代理程式與設定</summary>
 
-<p align="center">
-  <img src="docs/screenshots/zh-TW/og-card.png" alt="Syrtis：積沙成洲" width="800">
-</p>
-
-選單列標題可顯示今日的 token 數量、花費、即時每分鐘 token 消耗速率，或是剩餘的訂閱額度——並以訊號格、環形進度條或隨時間窗消耗而融化的冰棒呈現。選單列上的貓咪會隨著用量攀升越轉越快，這個設計源自 Takuto Nakamura 開發的 [RunCat](https://kyome.io/runcat/)。
-
----
-
-## 儀表板
-
-點選圖示即可開啟 Liquid Glass 面板（在 macOS 27 之前的系統為彈出視窗 popover）。上方的 **App 標籤頁**可篩選要檢視的 agent；**視圖切換**則提供八種視圖：總覽、額度、模型、每月、每日、每小時、統計與 Agent；此外還能將全年的用量呈現為可自由旋轉視角的 3D 圖表。
-
-<p align="center">
-  <img src="docs/screenshots/zh-TW/graph-3d.png" alt="互動式 3D 貢獻圖" width="400">
-</p>
-
+<p align="center"><sub>所有截圖均使用範例資料。</sub></p>
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/zh-TW/overview.png" alt="總覽" width="300"><br><sub><b>總覽</b> — 最吃緊的額度上限、今日用量，以及全年概況</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/zh-TW/quota.png" alt="額度檢視" width="300"><br><sub><b>額度</b> — 歷史週期與額度重置時間</sub></td>
+    <td align="center" width="50%"><b>總覽</b><br>今日用量與最吃緊的額度<br><br><img src="docs/screenshots/overview.png" width="340" alt="用量趨勢與剩餘額度"></td>
+    <td align="center" width="50%"><b>額度</b><br>工作階段與每週額度的重設時間<br><br><img src="docs/screenshots/quota.png" width="340" alt="Claude Code 工作階段額度變化"></td>
   </tr>
   <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/zh-TW/models.png" alt="模型檢視" width="300"><br><sub><b>模型</b> — 依花費排序的各模型用量</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/zh-TW/monthly.png" alt="每月檢視" width="300"><br><sub><b>每月</b> — 活躍月份與單月用量展開</sub></td>
+    <td align="center"><b>每小時用量</b><br>各時段的 token 數與費用<br><br><img src="docs/screenshots/hourly.png" width="340" alt="每小時用量時間軸"></td>
+    <td align="center"><b>代理程式</b><br>各代理程式的訊息數、token 數與費用<br><br><img src="docs/screenshots/agents.png" width="340" alt="代理程式費用明細"></td>
   </tr>
-  <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/zh-TW/daily.png" alt="每日檢視" width="300"><br><sub><b>每日</b> — 活躍日期與單日用量展開</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/zh-TW/hourly.png" alt="每小時檢視" width="300"><br><sub><b>每小時</b> — 一天之中各時段的 token 消耗分佈</sub></td>
-  </tr>
-  <tr>
-    <td align="center" width="50%"><img src="docs/screenshots/zh-TW/stats.png" alt="統計檢視" width="300"><br><sub><b>統計</b> — 重點摘要與連續使用天數</sub></td>
-    <td align="center" width="50%"><img src="docs/screenshots/zh-TW/agents.png" alt="Agent 檢視" width="300"><br><sub><b>Agent</b> — 依花費排序的子 agent</sub></td>
-  </tr>
-  <tr>
-    <td align="center" colspan="2"><img src="docs/screenshots/zh-TW/settings.png" alt="設定" width="300"><br><sub><b>設定</b> — 選單列標題、圖示與額度資料來源</sub></td>
-  </tr>
+  <tr><td colspan="2" align="center"><b>設定</b><br>選擇選單列文字、圖示和動畫速度<br><br><img src="docs/screenshots/settings.png" width="760" alt="已選取速率計的選單列設定"></td></tr>
 </table>
+</details>
 
-此外還包含具備速率預測的 **OAuth 額度卡片**、即時工作階段追蹤、連續使用紀錄，以及完整的鍵盤操作（⌘1–9 切換標籤頁、⌘G 開關圖表、⌘, 開啟設定）。背景重新整理失敗時絕不清空既有數值，介面會持續保留最後確認的數值，直到取得新資料為止。
+開啟面板後，按 <kbd>⌘</kbd> + <kbd>1</kbd> 查看所有工具，按 <kbd>⌘</kbd> + <kbd>2</kbd>–<kbd>9</kbd> 選擇工具，在總覽中按 <kbd>⌘</kbd> + <kbd>G</kbd> 切換圖表。
 
-## 安裝
+## 安裝與更新
 
-```sh
-brew install --cask nanako0129/tap/syrtis
-```
+**安裝 DMG：** 如果本專案的 GitHub Releases 提供 TokenBar 磁碟映像檔，下載並開啟後，將 `TokenBar.app` 拖入「應用程式」檔案夾。
 
-軟體內部更新透過 Sparkle 派送；測試版可於設定（Settings → "Receive beta updates"）中選擇加入。正式版以 Developer ID 簽署並經 Apple 公證（notarized），macOS 開啟時不會出現 Gatekeeper 警告。每個 [GitHub Release](https://github.com/Nanako0129/syrtis/releases/latest) 也附有 DMG，拖進「應用程式」即可安裝。執行環境需求為搭載 Apple Silicon 晶片的 Mac，且作業系統需為 macOS 14+（Liquid Glass 介面需要 macOS 26，玻璃面板則需要 macOS 27；更早的系統版本會自動退回傳統半透明效果 vibrancy fallback）。從原始碼編譯需要 Xcode 27。若仍在 macOS 11–13 環境，最終的 Tauri 版本依然以 [`tokenbar@legacy`](https://github.com/Nanako0129/TokenBar-Tauri) 維持提供。
-
-## 運作原理
-
-資料處理完全由 Rust 負責：Syrtis 自有的 [`crates/syrtis_core`](crates/syrtis_core) 引擎負責解析工作階段、使用量儲存、去重與計算價格；`crates/tb_core_ffi` 則負責額度擷取並公開 C ABI。兩者都是本 repository 的一般原始碼，不需另外取得或發布引擎。其餘部分皆由 Swift 負責：包含 SwiftUI 介面、`NSStatusItem` 選單列外殼與 Sparkle 更新機制。
+**從原始碼建置：** 安裝 Xcode 27 和 Rust，在專案根目錄執行：
 
 ```sh
-make                        # cargo build --release, then swift build
-make run                    # build + launch Syrtis
-swift run Syrtis --smoke  # run the FFI smoke test
+make bundle
 ```
 
-[專案知識庫](docs/knowledge/README.md)是瞭解 Rust 到 Swift 架構、驗證閘門、共享引擎邊界、發布鏈與維護狀態的正式指引。
+將 `dist/TokenBar.app` 複製到「應用程式」檔案夾。更新需手動安裝。安裝前請結束舊版，原有設定與本機用量紀錄會保留。
 
-> 請在儲存庫根目錄執行 `swift build` — `Package.swift` 中的連結器路徑 `-L target/release`
-> 為相對路徑。
+## 資料與網路存取
 
-## 贊助 Syrtis
+TokenBar 在 Mac 上解析紀錄並儲存用量歷史。更新模型價格時，App 可能會連線下載價目表。查詢即時額度時，App 會使用你已登入的帳號連線至支援的服務供應商。預估費用可能與實際帳單不同。
 
-Syrtis 堅持本機優先，無需註冊 Syrtis 帳號，但要讓計算結果在 25+ 款 AI 寫程式工具上持續保持可靠，是一項涵蓋廣泛相容性的維護工作。解析器的調整牽涉 Rust、FFI、Swift 與 Windows 版本；即時額度卡片需要維持真實的 OAuth 或訂閱帳號以及供應商 API；發布流程則涵蓋 macOS 原生行為、Sparkle 簽名與 appcast、Homebrew 以及舊版遷移資料。
+## 授權與致謝
 
-贊助能協助支應測試帳號費用、CI 與發布基礎設施，以及隨上游檔案格式異動而維護解析器所需的時間。若 Syrtis 協助你看清了 AI 預算的流向，歡迎透過 Patreon 贊助後續的開發。
+[MIT 授權條款](LICENSE) · [貢獻指南](CONTRIBUTING.md) · [開發文件](docs/knowledge/README.md)
 
-[![Support Syrtis on Patreon](https://img.shields.io/badge/Support_on_Patreon-FF424D?style=for-the-badge&logo=patreon&logoColor=white)](https://www.patreon.com/cw/Nanako0129/membership)
-
-## 參與貢獻
-
-關於環境建置、特定變更指引、驗證方式與 Pull Request 要求，請參閱 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
-## 致謝
-
-Syrtis 建立在 Junho Yeo 所開發的 **[tokscale](https://github.com/junhoyeo/tokscale)** 之上。Syrtis 自有的 [`syrtis-core`](crates/syrtis_core) 引擎源自該核心及 [tokscale-core fork](https://github.com/Nanako0129/tokscale-core)，保留其 MIT 授權與作者署名，負責超過 25 款 agent 的工作階段解析、去重與計價。tokscale 的互動式 TUI 亦是整個儀表板的架構藍本：總覽、模型、每月、每日、每小時、統計與 Agent 等視圖，以及 `In · Out · CR · CW` 欄位劃分，皆以此為雛形設計。
-
-本產品線最初源自 handlecusion 開發的 [tokcat](https://github.com/handlecusion/tokcat) 的 fork——亦即最早以 tokscale 為基礎打造的 Tauri 選單列工具。當前的原生應用程式則是完全不包含 tokcat 程式碼的原生 Swift 重寫版，但選單列型態與招牌的旋轉貓咪皆源於該專案；貓咪的靈感則可追溯至 Takuto Nakamura 的 [RunCat](https://kyome.io/runcat/)。額度消耗速率卡片則參考了 Peter Steinberger 的 [CodexBar](https://github.com/steipete/CodexBar)。
-
-全數採用 MIT 授權條款。以 [MIT](LICENSE) 授權發布。
+TokenBar 源自 handlecusion 的 tokcat，Nanako 將其分支重寫為原生 macOS App。Rust 引擎源自 Junho Yeo 的 tokscale 和 Nanako 維護的 tokscale-core 分支。選單列貓咪動畫與額度預測分別參考了 Takuto Nakamura 的 RunCat 和 Peter Steinberger 的 CodexBar。
