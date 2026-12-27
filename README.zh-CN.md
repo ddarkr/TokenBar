@@ -7,7 +7,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a> · <a href="README.zh-TW.md">繁體中文</a> · <b>简体中文</b></p>
 
 <p align="center">
-  <img src="docs/screenshots/dashboard.png" width="100%" alt="TokenBar 的模型费用、Claude Code 用量与 3D 活动图（示例数据）">
+  <img src="docs/screenshots/dashboard.png" width="100%" alt="TokenBar 展示 9 个模型的预估费用、各模型每日 token 用量与 3D 活动图（30 天示例数据）">
 </p>
 
 TokenBar 读取 **Claude Code**、**Codex**、**Cursor**、**OpenCode**、**Gemini CLI** 等工具已保存在 Mac 上的会话日志。菜单栏可以显示今天的 token 用量、预估费用、实时每分钟 token 数或剩余订阅额度。用量越快增长，速率计的柱条就越高。

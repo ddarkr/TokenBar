@@ -7,7 +7,7 @@
 <p align="center"><b>English</b> · <a href="README.ko.md">한국어</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/screenshots/dashboard.png" width="100%" alt="TokenBar showing model costs, Claude Code usage and a 3D activity chart with sample data">
+  <img src="docs/screenshots/dashboard.png" width="100%" alt="TokenBar showing estimated costs for nine models, daily token usage by model and a 3D activity chart with 30 days of sample data">
 </p>
 
 TokenBar reads the session logs that **Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Gemini CLI** and other tools already save on your Mac. Put today’s tokens, estimated cost, live tokens per minute or remaining quota in the menu bar. The meter fills as your token rate climbs.

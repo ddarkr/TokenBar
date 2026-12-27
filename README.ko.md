@@ -7,7 +7,7 @@
 <p align="center"><a href="README.md">English</a> · <b>한국어</b> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/screenshots/dashboard.png" width="100%" alt="예시 데이터로 본 TokenBar의 모델별 비용, Claude Code 사용량, 3D 활동 그래프">
+  <img src="docs/screenshots/dashboard.png" width="100%" alt="30일간의 예시 데이터로 본 9개 모델의 예상 비용, 모델별 일일 토큰 사용량과 3D 활동 그래프">
 </p>
 
 TokenBar는 **Claude Code**, **Codex**, **Cursor**, **OpenCode**, **Gemini CLI** 같은 도구가 Mac에 저장한 세션 로그를 읽습니다. 메뉴 막대에는 오늘 사용한 토큰 수, 예상 비용, 분당 토큰 수, 남은 구독 한도 중 원하는 항목을 표시할 수 있습니다. 분당 토큰 수가 늘면 미터 아이콘의 막대도 올라갑니다.

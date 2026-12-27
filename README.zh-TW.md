@@ -7,7 +7,7 @@
 <p align="center"><a href="README.md">English</a> · <a href="README.ko.md">한국어</a> · <b>繁體中文</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/screenshots/dashboard.png" width="100%" alt="TokenBar 的模型費用、Claude Code 用量與 3D 活動圖（範例資料）">
+  <img src="docs/screenshots/dashboard.png" width="100%" alt="TokenBar 顯示 9 個模型的預估費用、各模型每日 token 用量與 3D 活動圖（30 天範例資料）">
 </p>
 
 TokenBar 讀取 **Claude Code**、**Codex**、**Cursor**、**OpenCode**、**Gemini CLI** 等工具已儲存在 Mac 上的工作階段紀錄。選單列可以顯示今天的 token 用量、預估費用、即時每分鐘 token 數或剩餘訂閱額度。每分鐘用掉的 token 越多，速率計的長條就越高。
