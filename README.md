@@ -41,7 +41,9 @@ While the dashboard is open, press <kbd>⌘</kbd> + <kbd>1</kbd> for all tools, 
 
 ## Install or update
 
-**From a DMG:** Download the TokenBar disk image from this repository’s GitHub Releases when available. Open it and drag `TokenBar.app` into Applications.
+**First install:** Download the DMG from this repository’s GitHub Releases when available. Quit any older copy, open the DMG and drag `TokenBar.app` into Applications. If your version predates Sparkle, upgrade manually once. Ad-hoc builds aren’t notarized by Apple. If Gatekeeper blocks the first launch, use **System Settings → Privacy & Security → Open Anyway** only if you trust the download.
+
+**Updates:** By default, Sparkle checks GitHub Releases daily for stable updates, downloads them and installs them when you quit TokenBar. In **Settings → About**, you can turn off automatic installation or automatic checks, or check now. Updates keep your settings and local usage history.
 
 **From source:** Install Xcode 27 and Rust, then run this from the repository root:
 
@@ -49,7 +51,7 @@ While the dashboard is open, press <kbd>⌘</kbd> + <kbd>1</kbd> for all tools, 
 make bundle
 ```
 
-Copy `dist/TokenBar.app` into Applications. Updates are manual. Quit the previous app before installing; your settings and local usage history carry over.
+Quit TokenBar and copy `dist/TokenBar.app` into Applications. Source builds without an [update feed and public key](docs/knowledge/release.md#sparkle-setup) require manual updates.
 
 ## Data and network access
 

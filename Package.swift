@@ -10,6 +10,11 @@ let package = Package(
         .executable(name: "crosscheck-harness", targets: ["CrossCheckHarness"]),
     ],
     targets: [
+        .binaryTarget(
+            name: "Sparkle",
+            url: "https://github.com/sparkle-project/Sparkle/releases/download/2.11.1/Sparkle-for-Swift-Package-Manager.zip",
+            checksum: "a2117a9371eae8058cee212525e16c0613b553ab068e66e70642e3b0a3ef9628"
+        ),
         .target(name: "CTB", path: "Sources/CTB"),
         .target(
             name: "TokenBarCore",
@@ -18,7 +23,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "TokenBar",
-            dependencies: ["TokenBarCore"],
+            dependencies: ["TokenBarCore", "Sparkle"],
             path: "Sources/TokenBar",
             resources: [
                 .copy("Resources/agent-icons"),
@@ -43,7 +48,10 @@ let package = Package(
                 .copy("Resources/Localizations/zh-Hans.lproj"),
                 .copy("Resources/Localizations/zh-Hant.lproj"),
             ],
-            linkerSettings: rustLinkerSettings
+            linkerSettings: rustLinkerSettings + [
+                // SwiftPM also supplies @loader_path for the bare executable.
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
+            ]
         ),
         // Swift↔C# fixture cross-check harness. Depends on TokenBarCore (which
         // links the Rust staticlib), so it needs the same rustLinkerSettings.

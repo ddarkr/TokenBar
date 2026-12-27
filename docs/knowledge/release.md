@@ -10,20 +10,46 @@ sources: [".github/workflows/release.yml", "scripts/check_ci_gate.sh", ".github/
 
 # Release and delivery
 
-TokenBar ships only through this repository’s GitHub Releases. Users manually download `TokenBar-<version>.dmg` or `TokenBar.app.tar.gz`, quit the running app and install `TokenBar.app` in `/Applications`. Both artifacts contain the same signed and notarized app. The app does not check for or install updates.
+Install `TokenBar.app` in `/Applications` from this repository’s GitHub Releases. Quit any previous copy before replacing it from `TokenBar-<version>.dmg` or `TokenBar.app.tar.gz`. Both contain the same app. Versions without Sparkle need one manual upgrade. Ad-hoc builds are not notarized: Gatekeeper may block first launch. Only use **System Settings → Privacy & Security → Open Anyway** for a trusted download.
+
+By default, Sparkle checks GitHub daily for stable releases, downloads updates and installs them when TokenBar quits. **Settings → About** shows the last check and controls automatic checks and installation. Turning off checks disables automatic installation but still allows **Check for Updates…**.
 
 > **授權邊界：** 計畫核准不代表可以發版。建立或推送 tag、觸發簽署、發布或修改 Release 與附件，都必須取得該次操作的明確授權。見 [`workflow.md`](workflow.md)。
+
+[Application release](#application-release) · [Sparkle setup](#sparkle-setup) · [Developer ID signing and notarization](#developer-id-signing-and-notarization) · [Local network usage description](#local-network-usage-description) · [Migration principle](#migration-principle) · [Post-release verification](#post-release-verification)
 
 ## Application release
 
 [The release workflow](../../.github/workflows/release.yml) runs on `v*` tag pushes. Use an annotated tag `v<version>` on the approved commit, with message `TokenBar <version>` matching the release title. Leave existing tags alone. A version containing a hyphen is marked as a prerelease.
 
 1. **Gate.** [`check_ci_gate.sh`](../../scripts/check_ci_gate.sh) requires successful `main` push runs of both [`ci.yml`](../../.github/workflows/ci.yml) and [`ci-release.yml`](../../.github/workflows/ci-release.yml) at the tagged SHA. A PR run or manual dispatch cannot substitute. Re-run a failed push run before retrying the release. The gate catches mistakes; it cannot defend against a commit that removes the gate itself.
-2. **Build.** The build job runs without signing material. It builds Rust and Swift, assembles the ad-hoc bundle with [`bundle.sh`](../../scripts/bundle.sh), and transfers `unsigned.tar` to the signing job.
-3. **Sign.** The protected `release` Environment supplies the Developer ID Application identity, team and notary credentials. The signing job requires the material, signs and notarizes the app, builds both artifacts and verifies each before publication.
-4. **Publish.** Only a release tag can publish. The job uses the current GitHub repository and `gh release create --generate-notes` to attach the DMG and tar archive. GitHub generates the notes from repository history.
+2. **Build.** The build job has no private signing material. It embeds the required repository variable `SPARKLE_PUBLIC_KEY` and `https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml` in the ad-hoc bundle, including for prereleases. It transfers `unsigned.tar` to the signing job.
+3. **Sign and verify.** Before signing, check the transferred bundle’s `com.nyanako.tokenbar` identifier, version, build, public key, feed URL and daily automatic check and install defaults. Require a signed feed bound to that identifier with no expiry of the signature requirement, archive verification before extraction and package updates disabled. Unset `RELEASE_SIGNING` or `developer-id` requires the [Apple gates](#developer-id-signing-and-notarization). Only the repository variable `RELEASE_SIGNING=adhoc` selects free distribution without an Apple certificate. Verify the ad-hoc app, nested code, extracted archive and ad-hoc signed DMG including the mounted app. This mode provides neither Apple notarization nor proof of Gatekeeper acceptance. Invalid modes or missing required credentials stop the release; there is no fallback.
+4. **Sign the update.** For stable versions, [sign the final DMG and appcast](../../scripts/sparkle_appcast.sh) with Sparkle Ed25519. Verify the Latest appcast and preserve its stable entries. Start a new feed only for the first stable release or when no published stable release has an `appcast.xml` asset. If Latest lacks the asset but an earlier stable release has one, stop and recover the missing feed before retrying. API, download and verification failures also stop publication. Serialize feed generation with publication.
+5. **Publish.** Only a release tag can publish. `gh release create --generate-notes` attaches the DMG, tar archive and stable appcast together. Prereleases omit the appcast and must not become Latest.
 
-**Dry run:** `workflow_dispatch` on `main` skips the tag gate, builds, signs, notarizes and verifies both artifacts, and retains them for one day without publishing. A dry run still uses signing credentials and Apple’s notary service.
+**Dry run:** `workflow_dispatch` on `main` skips the tag gate and exercises the selected signing mode, artifact verification and update signing without a prior feed. It retains artifacts for one day without publishing. Developer ID mode still contacts Apple’s notary service.
+
+## Sparkle setup
+
+Use Sparkle 2.11.1’s [`generate_keys`](https://github.com/sparkle-project/Sparkle/blob/2.11.1/generate_keys/main.swift) on a trusted Mac. Protect the `release` Environment with required reviewers before uploading any secret. Confirm the target repository and obtain authorization before changing its configuration.
+
+1. Choose a unique Keychain account for this distribution. Run `generate_keys --account "$account"` once and store only the public `SUPublicEDKey` value from `generate_keys --account "$account" -p` in the repository variable `SPARKLE_PUBLIC_KEY`.
+2. Back up the same key securely offline in encrypted storage. Keep it across releases: installed apps trust the embedded public key. Losing the signing key can force a manual reinstall.
+3. Export the base64 seed to a private temporary directory outside the checkout and supply it to the protected `release` Environment via standard input. Set `repo` to the intended `owner/repository` and `account` to the account above. Never print the seed, put it in command arguments, commit it or expose it to the build job.
+
+```sh
+(
+  set -eu
+  umask 077
+  tmp=$(mktemp -d)
+  trap 'rm -f "$tmp/seed"; rmdir "$tmp"' EXIT
+  generate_keys --account "${account:?}" -x "$tmp/seed"
+  gh secret set SPARKLE_PRIVATE_KEY --repo "${repo:?}" --env release < "$tmp/seed"
+)
+```
+
+For local builds, [`bundle.sh`](../../scripts/bundle.sh) accepts `SPARKLE_PUBLIC_KEY` and `SPARKLE_FEED_URL` together. Supplying only one is an error. Omit both for manual updates without an active updater. Never bundle the private key.
 
 ## Developer ID signing and notarization
 
@@ -52,6 +78,6 @@ Developer ID signing does not authorize changing local secret storage. The accou
 
 ## Post-release verification
 
-Check the repository, tag SHA, release title, prerelease status and both downloadable assets. Verify the downloaded archive and mounted DMG against the expected team. Compare the generated notes with the actual release diff and [contributor-credit rules](communication.md#contributor-credit). A local preview is not evidence of the published body.
+Check the repository, tag SHA, release title, prerelease status and downloadable assets. Verify the downloaded archive and mounted DMG against the selected signing mode and, for Developer ID, the expected team. For stable releases, fetch the Latest appcast, check the version and download URL, and verify the downloaded DMG’s Ed25519 signature against the previous app’s public key. For prereleases, confirm Latest did not change. Compare the generated notes with the actual release diff and [contributor-credit rules](communication.md#contributor-credit). A local preview is not evidence of the published body.
 
 If publication stops partway, inspect the release before retrying. If it does not exist, retry the failed publishing job after correcting the cause. If it already exists, recover missing assets from the verified signed artifact with explicit authorization rather than moving the tag. Correct inaccurate release text without rebuilding. A bad binary requires a new signed version, not a silent replacement.

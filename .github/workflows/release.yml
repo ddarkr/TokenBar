@@ -3,16 +3,21 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  # Dispatch on main builds, signs, notarizes and verifies both artifacts.
-  # Keep them for one day without publishing a release.
+  # Dispatch on main exercises the configured signing path and Sparkle.
+  # Keep artifacts for one day without publishing a release.
   workflow_dispatch:
 
 # Every job states its own permissions; nothing is granted by default.
 permissions: {}
 
+env:
+  SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+  SPARKLE_FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.xml
+
 # Keep signing material in the reviewer-protected `release` Environment.
-#   secrets    DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD, NOTARY_KEY_P8
-#   variables  NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID
+#   secret     SPARKLE_PRIVATE_KEY (stable releases and dry runs)
+#   Apple only DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD, NOTARY_KEY_P8
+#              NOTARY_KEY_ID, NOTARY_ISSUER_ID, APPLE_TEAM_ID (variables)
 # Only `sign` and `publish` enter it.
 # `build` runs the Rust and Swift toolchains and every dependency's build
 # script, so it holds no secret and cannot write to the repository.
@@ -64,6 +69,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -82,12 +88,16 @@ jobs:
           else
             VERSION="0.0.0-dryrun.$GITHUB_RUN_NUMBER"
           fi
+          BUILD=$(git rev-list --count HEAD)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "BUILD=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
 
       - name: Build and bundle (ad-hoc)
-        run: scripts/bundle.sh "$VERSION" "$BUILD"
+        run: |
+          : "${SPARKLE_PUBLIC_KEY:?Set the SPARKLE_PUBLIC_KEY repository variable}"
+          scripts/bundle.sh "$VERSION" "$BUILD"
 
       # Preserve the executable's mode across the artifact transfer.
       - name: Archive the unsigned app
@@ -100,9 +110,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Developer ID signing, notarization and verification. Runs
-  # only first-party actions, never cargo or the Rust toolchain, never the
-  # built app, and never a tool taken from the build artifact.
+  # Package and verify both formats. Never execute the built app or tools
+  # from the build artifact in either protected job.
   sign:
     needs: build
     # Explicit: without it the skipped gate of a dry run would skip
@@ -117,6 +126,8 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
+      BUILD: ${{ needs.build.outputs.build }}
+      RELEASE_SIGNING: ${{ vars.RELEASE_SIGNING || 'developer-id' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -131,6 +142,10 @@ jobs:
             push:refs/tags/v*|workflow_dispatch:refs/heads/main) ;;
             *) echo "error: signing refused for $GITHUB_EVENT_NAME on $GITHUB_REF" >&2; exit 1 ;;
           esac
+          case "$RELEASE_SIGNING" in
+            developer-id|adhoc) ;;
+            *) echo "error: RELEASE_SIGNING must be developer-id or adhoc" >&2; exit 1 ;;
+          esac
 
       # Into RUNNER_TEMP, never over the checkout: the artifact comes from
       # the unprivileged job, and unpacked here it could replace the scripts
@@ -140,10 +155,56 @@ jobs:
           name: unsigned
           path: ${{ runner.temp }}/unsigned
 
+      - name: Check release metadata before signing
+        run: |
+          set -euo pipefail
+          mkdir work
+          tar -xf "$RUNNER_TEMP/unsigned/unsigned.tar" -C work
+          python3 -I - <<'PY'
+          import os
+          import plistlib
+
+          with open("work/TokenBar.app/Contents/Info.plist", "rb") as source:
+              plist = plistlib.load(source)
+          expected = {
+              "CFBundleIdentifier": "com.nyanako.tokenbar",
+              "CFBundleVersion": os.environ["BUILD"],
+              "CFBundleShortVersionString": os.environ["VERSION"],
+              "SUPublicEDKey": os.environ["SPARKLE_PUBLIC_KEY"],
+              "SUFeedURL": os.environ["SPARKLE_FEED_URL"],
+              "SURequireSignedFeed": True,
+              "SURequireFeedBundleIdentifier": True,
+              "SUSignedFeedFailureExpirationInterval": 0,
+              "SUVerifyUpdateBeforeExtraction": True,
+              "SUAllowsPackageUpdates": False,
+              "SUEnableAutomaticChecks": True,
+              "SUScheduledCheckInterval": 86400,
+              "SUAutomaticallyUpdate": True,
+          }
+          for key, value in expected.items():
+              actual = plist.get(key)
+              if type(actual) is not type(value) or actual != value:
+                  raise SystemExit(f"error: unexpected or missing release metadata: {key}")
+          PY
+
+      - name: Package and verify ad-hoc release (not notarized)
+        if: env.RELEASE_SIGNING == 'adhoc'
+        run: |
+          set -euo pipefail
+          tar -czf TokenBar.app.tar.gz -C work TokenBar.app
+          mkdir check
+          tar -xzf TokenBar.app.tar.gz -C check
+          scripts/verify_signed_app.sh check/TokenBar.app -
+          DMG="TokenBar-$VERSION.dmg"
+          scripts/make_dmg.sh work/TokenBar.app "$DMG"
+          codesign --force --sign - "$DMG"
+          scripts/verify_signed_dmg.sh "$DMG" -
+
       # An empty secret must stop the release, not quietly yield an ad-hoc
       # build (a misnamed secret or a missing `environment:` reads as "").
       # No `set -x` anywhere in this step: it would print the passwords.
       - name: Sign, notarize and verify
+        if: env.RELEASE_SIGNING == 'developer-id'
         env:
           DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
@@ -185,8 +246,6 @@ jobs:
             | awk -v team="($APPLE_TEAM_ID)" 'index($0, "Developer ID Application:") && index($0, team) { print $2; exit }')
           [ -n "$IDENTITY" ] || { echo "error: no Developer ID Application identity for team $APPLE_TEAM_ID in the certificate" >&2; exit 1; }
 
-          mkdir -p work
-          tar -xf "$RUNNER_TEMP/unsigned/unsigned.tar" -C work
           scripts/codesign_app.sh work/TokenBar.app "$IDENTITY" "$KC"
           NOTARY_KEY_FILE="$P8" scripts/notarize_app.sh work/TokenBar.app
 
@@ -205,8 +264,14 @@ jobs:
           scripts/verify_signed_dmg.sh "$DMG" "$APPLE_TEAM_ID"
 
       - name: Remove the signing keychain
-        if: always()
+        if: always() && env.RELEASE_SIGNING == 'developer-id'
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
+      - name: Exercise Sparkle signing without publishing or reading prior history
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: bash scripts/sparkle_appcast.sh "TokenBar-$VERSION.dmg" "$BUILD" "$VERSION" "$GITHUB_REPOSITORY"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -214,6 +279,7 @@ jobs:
           path: |
             TokenBar.app.tar.gz
             TokenBar-${{ env.VERSION }}.dmg
+            appcast.xml
           if-no-files-found: error
           retention-days: 1
 
@@ -221,8 +287,10 @@ jobs:
   publish:
     needs: [build, sign]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: macos-26
     environment: release
+    # Keep history lookup, signing and publication inside the same lock,
+    # including on retries of this job alone.
     concurrency:
       group: release-publish
       cancel-in-progress: false
@@ -231,27 +299,69 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.build.outputs.version }}
+      BUILD: ${{ needs.build.outputs.build }}
     steps:
       - name: Require a release tag
         run: |
           case "$GITHUB_REF" in
-            refs/tags/v*) ;;
+            refs/tags/v*) test "$GITHUB_REF_NAME" = "v$VERSION" ;;
             *) echo "error: publishing refused for $GITHUB_REF" >&2; exit 1 ;;
           esac
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: ${{ !contains(github.ref_name, '-') }}
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: signed
           path: ${{ runner.temp }}/signed
 
+      - name: Fetch the latest stable appcast
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Bootstrap only if no stable release has ever shipped an appcast.
+          stable=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false)
+              | if any(.assets[]; .name == "appcast.xml") then "feed" else "legacy" end')
+          if [[ -n "$stable" ]]; then
+            asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" \
+              --jq '.assets[] | select(.name == "appcast.xml") | .id')
+            if [[ -n "$asset" ]]; then
+              gh api -H 'Accept: application/octet-stream' \
+                "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > "$RUNNER_TEMP/previous.xml"
+              echo "PREVIOUS_APPCAST=$RUNNER_TEMP/previous.xml" >> "$GITHUB_ENV"
+            elif [[ "$stable" == *feed* ]]; then
+              echo "error: Latest is missing appcast.xml despite existing stable feed history" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Sign the verified stable DMG for Sparkle
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          DMG: ${{ runner.temp }}/signed/TokenBar-${{ env.VERSION }}.dmg
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          bash scripts/sparkle_appcast.sh "$DMG" "$BUILD" "$VERSION" "$GITHUB_REPOSITORY" ${PREVIOUS_APPCAST:+"$PREVIOUS_APPCAST"}
+
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}/signed
         run: |
-          flags=()
-          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" \
-            TokenBar.app.tar.gz "TokenBar-$VERSION.dmg" \
+          assets=(TokenBar.app.tar.gz "TokenBar-$VERSION.dmg")
+          if [[ "$VERSION" == *-* ]]; then
+            flags=(--prerelease --latest=false)
+          else
+            flags=(--latest)
+            assets+=(appcast.xml)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "TokenBar $VERSION" --generate-notes "${flags[@]}"

@@ -292,3 +292,12 @@
 "No token counts in this range." = "No token counts in this range.";
 "No cost data in this range." = "No cost data in this range.";
 "%lld weeks" = "%lld weeks";
+
+/* Software updates */
+"Software Updates" = "Software Updates";
+"Automatically check for updates" = "Automatically check for updates";
+"Automatically download and install updates" = "Automatically download and install updates";
+"Last checked" = "Last checked";
+"Never" = "Never";
+"Check for Updates…" = "Check for Updates…";
+"Update Available" = "Update Available";

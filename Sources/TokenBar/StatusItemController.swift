@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import TokenBarCore
 
@@ -10,6 +11,8 @@ import TokenBarCore
 @MainActor
 final class StatusItemController: NSObject {
     private let statusItem: NSStatusItem
+    private var updateReminder: NSStatusItem?
+    private var updateObservation: AnyCancellable?
     private let popover: NSPopover
     /// Source of truth for the popover's (user-adjustable) height.
     let chrome = PopoverChrome()
@@ -140,11 +143,38 @@ final class StatusItemController: NSObject {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             animationSurface = StatusItemAnimationSurface(button: button)
         }
+        updateObservation = AppUpdates.shared?.$updateAvailable.sink { [weak self] available in
+            self?.showUpdateReminder(available)
+        }
     }
 
     /// Supplies the latest quota payload for the right-click menu
     /// (AppDelegate wires this to the tray animator's cache).
     var quotaPayloadProvider: (() -> AgentUsagePayload?)?
+
+    // A separate clickable symbol keeps the main animated icon, usage title
+    // and expanded-interface click behavior intact while an update is pending.
+    private func showUpdateReminder(_ available: Bool) {
+        if !available {
+            if let updateReminder { NSStatusBar.system.removeStatusItem(updateReminder) }
+            updateReminder = nil
+            return
+        }
+        guard updateReminder == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let label = "TokenBar — " + "Update Available".localized
+        item.button?.image = NSImage(
+            systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: label)
+        item.button?.toolTip = label
+        item.button?.setAccessibilityLabel(label)
+        item.button?.target = self
+        item.button?.action = #selector(checkForUpdates(_:))
+        updateReminder = item
+    }
+
+    @objc private func checkForUpdates(_ sender: Any?) {
+        AppUpdates.shared?.checkForUpdates()
+    }
 
     func setAnimatedFrames(_ frames: [NSImage], speed: Float) {
         guard !frames.isEmpty else {
@@ -426,6 +456,8 @@ final class StatusItemController: NSObject {
     /// connection-invalidation — the latter left RunningBoard "waiting on
     /// exit context" for ~40s on quit (seen in the 2026-06-16 freeze logs).
     func tearDown() {
+        updateObservation = nil
+        showUpdateReminder(false)
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
         defaultsObserver = nil
         if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
@@ -525,6 +557,17 @@ final class StatusItemController: NSObject {
                 title: "Loading quotas…".localized, action: nil, keyEquivalent: "")
             loading.isEnabled = false
             menu.addItem(loading)
+        }
+
+        if let updates = AppUpdates.shared {
+            menu.autoenablesItems = false
+            menu.addItem(.separator())
+            let item = NSMenuItem(
+                title: updates.updateAvailable ? "Update Available".localized : "Check for Updates…".localized,
+                action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+            item.target = self
+            item.isEnabled = updates.canCheckForUpdates
+            menu.addItem(item)
         }
 
         // Pop up via a transient menu assignment so the next left-click still

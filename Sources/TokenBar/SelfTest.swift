@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import Sparkle
 import SwiftUI
 import TokenBarCore
 
@@ -972,6 +973,23 @@ enum SelfTest {
                 localNetworkUsage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
                 "packaged Info.plist declares a nonempty NSLocalNetworkUsageDescription "
                     + "(mutations: omitting the key, a blank string, or a non-string value)")
+            let framework = Bundle.main.privateFrameworksURL?
+                .appendingPathComponent("Sparkle.framework", isDirectory: true)
+            expect(Bundle(for: SPUUpdater.self).bundleURL.resolvingSymlinksInPath()
+                == framework?.resolvingSymlinksInPath(), "Sparkle loads from the app, not the build tree")
+            let info = Bundle.main.infoDictionary ?? [:]
+            if info["SUFeedURL"] != nil || info["SUPublicEDKey"] != nil {
+                let feed = (info["SUFeedURL"] as? String).flatMap { URL(string: $0) }
+                let key = (info["SUPublicEDKey"] as? String).flatMap { Data(base64Encoded: $0) }
+                expect(feed?.scheme?.lowercased() == "https" && feed?.host?.isEmpty == false
+                    && key?.count == 32, "packaged updates pair an HTTPS feed with an Ed25519 key")
+                expect(info["SURequireSignedFeed"] as? Bool == true
+                    && info["SURequireFeedBundleIdentifier"] as? Bool == true
+                    && info["SUSignedFeedFailureExpirationInterval"] as? Int == 0
+                    && info["SUVerifyUpdateBeforeExtraction"] as? Bool == true
+                    && info["SUAllowsPackageUpdates"] as? Bool == false,
+                    "packaged updates require a signed, app-bound feed and verified app archives")
+            }
         }
 
         // Per-level overrides survive reopening; Automatic restores the

@@ -41,7 +41,9 @@ TokenBar 讀取 **Claude Code**、**Codex**、**Cursor**、**OpenCode**、**Gemi
 
 ## 安裝與更新
 
-**安裝 DMG：** 如果本專案的 GitHub Releases 提供 TokenBar 磁碟映像檔，下載並開啟後，將 `TokenBar.app` 拖入「應用程式」檔案夾。
+**首次安裝：** 如果本專案的 GitHub Releases 提供 DMG，請下載並結束執行中的舊版。開啟 DMG，將 `TokenBar.app` 拖入「應用程式」檔案夾。不支援 Sparkle 的舊版也需要先手動升級一次。臨時簽署（ad-hoc）的版本未經 Apple 公證，Gatekeeper 可能會阻擋首次開啟。只有在確認下載來源可信時，才前往「系統設定 → 隱私權與安全性 → 強制打開」。
+
+**更新：** Sparkle 預設每天從 GitHub Releases 檢查並下載新的穩定版，在你結束 TokenBar 時安裝。你可以在「設定 → 關於」關閉自動安裝或自動檢查，也可以立即檢查更新。原有設定與本機用量紀錄會保留。
 
 **從原始碼建置：** 安裝 Xcode 27 和 Rust，在專案根目錄執行：
 
@@ -49,7 +51,7 @@ TokenBar 讀取 **Claude Code**、**Codex**、**Cursor**、**OpenCode**、**Gemi
 make bundle
 ```
 
-將 `dist/TokenBar.app` 複製到「應用程式」檔案夾。更新需手動安裝。安裝前請結束舊版，原有設定與本機用量紀錄會保留。
+結束 TokenBar，將 `dist/TokenBar.app` 複製到「應用程式」檔案夾。建置時未設定[更新來源與公鑰](docs/knowledge/release.md#sparkle-setup)的版本需要手動更新。
 
 ## 資料與網路存取
 
