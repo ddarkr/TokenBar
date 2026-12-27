@@ -736,7 +736,7 @@ final class TrayAnimator {
             if needsLocalRate { applyRate(0, generation: generation) }
             return
         }
-        let session = rateSession ?? scheduler.openSession()
+        let session = rateSession ?? scheduler.openSession(background: true)
         rateSession = session
         scheduler.setUsageReset(session) { [weak self] in
             guard let self else { return nil }

@@ -25,6 +25,7 @@ final class LocalUsageScheduler {
         var isRecent: Bool { kind == "rate" || kind == "trace" }
     }
     private struct Owner {
+        let background: Bool
         var queries: Set<Query> = []
         var quotas: Set<LocalUsageScope> = []
         var active = false
@@ -98,6 +99,7 @@ final class LocalUsageScheduler {
     private var forceRequested: UInt64 = 0
     private var forceVerified: UInt64 = 0
     private var lastCheck = -TimeInterval.infinity
+    private var lastCapture = -TimeInterval.infinity
     private var lastFull = -TimeInterval.infinity
     private var lastTopology = -TimeInterval.infinity
     private var lastPricing = -TimeInterval.infinity
@@ -173,10 +175,10 @@ final class LocalUsageScheduler {
         self.monotonicNow = monotonicNow; self.wallNow = wallNow
     }
 
-    func openSession() -> Session {
+    func openSession(background: Bool = false) -> Session {
         let token = Session()
         if !stopped {
-            owners[token] = Owner()
+            owners[token] = Owner(background: background)
             if automaticallySchedules, observers.isEmpty { installClockNotifications() }
         }
         return token
@@ -520,6 +522,19 @@ final class LocalUsageScheduler {
         return activeRecentQueries.isEmpty ? 10 : 5
     }
     private var checkInterval: TimeInterval { active ? 30 : 300 }
+    // A tray graph and its live-rate animation can otherwise keep replacing
+    // the source generation before the previous graph finishes. Rate expiry
+    // still runs on its own clock. Opening a window lifts the limit immediately.
+    private var dirtyDeadline: TimeInterval {
+        guard dirtySequence > checkedSequence else { return .infinity }
+        guard let dirtyAt else { return -.infinity }
+        let due = dirtyAt + 0.1
+        refreshDemand()
+        guard waiting.isEmpty, demandedQueries.contains(where: { $0.kind == "graph" }),
+              owners.values.allSatisfy({ $0.quotas.isEmpty && ($0.background || $0.queries.isEmpty) })
+        else { return due }
+        return max(due, lastCapture + 30)
+    }
     private var needsPricing: Bool {
         scopes.contains { $0.kind == "report" || $0.kind == "quota" }
             && monotonicNow() - lastPricing >= 3600
@@ -533,7 +548,7 @@ final class LocalUsageScheduler {
             || forceVerified < forceRequested || now - lastCheck >= checkInterval
             || now - lastFull >= fullVerificationInterval || now - lastTopology >= 300
             || needsPricing
-            || (dirtySequence > checkedSequence && (dirtyAt == nil || now >= dirtyAt! + 0.1)))
+            || now >= dirtyDeadline)
     }
     private func requestForce(_ force: Bool) -> UInt64 {
         if force { forceRequested &+= 1; retryAt = 0 }
@@ -665,7 +680,7 @@ final class LocalUsageScheduler {
             due = min(due, lastCheck + checkInterval, lastFull + fullVerificationInterval,
                       lastTopology + 300)
             if scopes.contains(where: { $0.kind != "recent" }) { due = min(due, lastPricing + 3600) }
-            if dirtySequence > checkedSequence { due = min(due, (dirtyAt ?? now) + 0.1) }
+            due = min(due, dirtyDeadline)
         }
         due = max(due, retryAt)
         deadline = Task { [weak self] in
@@ -769,6 +784,7 @@ final class LocalUsageScheduler {
             syncedScopes = requested
             previousLeaseUsable = true
             let completedAt = monotonicNow()
+            lastCapture = completedAt
             if hintedURLs == nil { lastCheck = completedAt }
             checkedSequence = sequence
             if full { lastFull = completedAt }

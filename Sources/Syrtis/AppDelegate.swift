@@ -567,7 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backgroundUsageSession = nil
             return
         }
-        let session = backgroundUsageSession ?? localScheduler.openSession()
+        let session = backgroundUsageSession ?? localScheduler.openSession(background: true)
         backgroundUsageSession = session
         localScheduler.update(session, queries: [.init(kind: "graph")], active: false) { [weak self] query, result in
             guard let self, query.year == nil,

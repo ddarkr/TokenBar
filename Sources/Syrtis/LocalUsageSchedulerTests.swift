@@ -200,12 +200,75 @@ private actor SchedulerFixtureSource: UsageDataSource {
 
 @MainActor
 extension LocalUsageScheduler {
-    static func selfTest(_ expect: @escaping (Bool, String) -> Void) async {
-        final class Clock {
-            var monotonic: TimeInterval = 0
-            var wall = Date(timeIntervalSince1970: 1_800_000_000)
-            func advance(_ seconds: TimeInterval) { monotonic += seconds; wall.addTimeInterval(seconds) }
+    private final class Clock {
+        var monotonic: TimeInterval = 0
+        var wall = Date(timeIntervalSince1970: 1_800_000_000)
+        func advance(_ seconds: TimeInterval) { monotonic += seconds; wall.addTimeInterval(seconds) }
+    }
+
+    private static func testBackgroundGraph(_ expect: (Bool, String) -> Void) async {
+        // The tray animator is active even when the dashboard is closed.
+        // Keep its clock moving without re-reading every source on each write.
+        let backgroundClock = Clock()
+        let backgroundSource = SchedulerFixtureSource()
+        await backgroundSource.useDistinctGraphs()
+        let backgroundScheduler = LocalUsageScheduler(
+            source: backgroundSource, observesSources: false, automaticallySchedules: false,
+            monotonicNow: { backgroundClock.monotonic }, wallNow: { backgroundClock.wall })
+        let backgroundApp = AppDelegate(source: backgroundSource, scheduler: backgroundScheduler)
+        backgroundApp.reconcileBackgroundUsageDemand(trayNeedsGraph: true, discordNeedsGraph: false)
+        let animator = backgroundScheduler.openSession(background: true)
+        let trayRate = Query(kind: "rate", windowSecs: 600)
+        backgroundScheduler.update(animator, queries: [trayRate], active: true) { _, _ in }
+        await backgroundScheduler.runDueWork()
+        let initialSyncs = backgroundScheduler.syncCount
+        let initialQueries = backgroundScheduler.queryCount
+        for _ in 1...29 {
+            backgroundClock.advance(1)
+            await backgroundSource.appendRecentEvent(at: Int64(backgroundClock.wall.timeIntervalSince1970 * 1000))
+            backgroundScheduler.sourcesChanged(requiresTopology: false, changedFileURLs: ["file:///log"])
+            await backgroundScheduler.runDueWork()
         }
+        expect(backgroundScheduler.syncCount == initialSyncs
+               && backgroundScheduler.queryCount == initialQueries + 5,
+               "tray-only bursts preserve five-second rate expiry without recollecting sources")
+        backgroundClock.advance(1)
+        await backgroundScheduler.runDueWork()
+        expect(backgroundScheduler.syncCount == initialSyncs + 1
+               && backgroundApp.lastGraph?.meta.generatedAt == "fixture-generation-30",
+               "continuous tray writes publish the newest graph at thirty seconds")
+        backgroundScheduler.release(animator)
+        await backgroundSource.appendRecentEvent(at: 0)
+        backgroundScheduler.sourcesChanged(requiresTopology: false, changedFileURLs: ["file:///log"])
+        backgroundClock.advance(1)
+        await backgroundScheduler.runDueWork()
+        expect(backgroundScheduler.syncCount == initialSyncs + 1,
+               "a background graph alone also coalesces file hints")
+        let foreground = backgroundScheduler.openSession()
+        let backgroundGraph = Query(kind: "graph")
+        backgroundScheduler.update(foreground, queries: [backgroundGraph], active: true) { _, _ in }
+        await backgroundScheduler.runDueWork()
+        let openedHistory = await backgroundSource.history()
+        expect(backgroundApp.lastGraph?.meta.generatedAt == "fixture-generation-31"
+               && openedHistory.0.last?.changedFileURLs == ["file:///log"],
+               "opening the dashboard immediately drains pending named hints")
+        backgroundScheduler.release(foreground)
+        let refresh = backgroundScheduler.openSession(background: true)
+        await backgroundSource.appendRecentEvent(at: 0)
+        backgroundScheduler.sourcesChanged(requiresTopology: true)
+        let forced = Task { try await backgroundScheduler.acquire(backgroundGraph, session: refresh, force: true) }
+        while backgroundScheduler.pendingAcquisitions == 0 { await Task.yield() }
+        await backgroundScheduler.runDueWork()
+        _ = try? await forced.value
+        let forcedHistory = await backgroundSource.history()
+        expect(backgroundApp.lastGraph?.meta.generatedAt == "fixture-generation-32"
+               && forcedHistory.0.last?.force == true,
+               "manual verification bypasses the tray interval")
+        backgroundScheduler.stop()
+    }
+
+    static func selfTest(_ expect: @escaping (Bool, String) -> Void) async {
+        await testBackgroundGraph(expect)
         let trayClock = Clock()
         let traySource = SchedulerFixtureSource()
         await traySource.useDistinctGraphs()
