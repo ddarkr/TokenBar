@@ -4,7 +4,7 @@ id: kb-native-design
 kind: canonical
 scope: repository
 read_when: changing Settings, dashboard lenses, cards, typography, glass, motion, or window lifecycle
-last_verified: 2026-12-27
+last_verified: 2026-12-28
 sources: ["Sources/TokenBar/NativeDesign.swift", "Sources/TokenBar/SettingsWindowController.swift", "Sources/TokenBar/Views/SettingsWindowView.swift", "Sources/TokenBar/Views/Cards.swift", "Sources/TokenBar/PopoverView.swift", "Sources/TokenBar/Views/UsageChartCard.swift", "Sources/TokenBar/Views/UsageTrend.swift", "Sources/TokenBar/Views/QuotaSummaryLine.swift", "Sources/TokenBarCore/OverviewCard.swift", "Sources/TokenBar/Views/ViewSwitch.swift", "Sources/TokenBar/Views/DashboardTabs.swift", "Sources/TokenBar/GlassPanelPresenter.swift", "Sources/TokenBar/Views/SettingsPanel.swift", "Sources/TokenBar/IconGalleryWindowController.swift"]
 ---
 
@@ -49,7 +49,9 @@ Dashboard 維持 400 pt 寬的浮動面板。標頭的用戶端選單展開 [Das
 
 [Overview](../../Sources/TokenBarCore/OverviewCard.swift) 先顯示圖表，再顯示設定提示、今日用量與訂閱額度摘要。摘要的帳號、時段、重設與預計用完時間可透過工具提示及輔助使用功能查閱。完整的 Agent limits 卡片與各卡片的隱藏設定保留。
 
-[用量圖](../../Sources/TokenBar/Views/UsageChartCard.swift) 預設顯示[用量趨勢](../../Sources/TokenBar/Views/UsageTrend.swift)，已有圖表偏好者沿用原選擇。圖表選單與 ⌘G 依序切換趨勢、長條圖、熱圖和 3D。趨勢涵蓋所選用戶端的活動日期範圍，90 天內逐日顯示，更長的範圍以整週為單位彙整，最多 90 個點。每個點顯示區間總量，保留無用量的日期，最後一段截止於範圍終日。依目前指標排列用戶端，超過三個時只列前兩名，其餘合併為「其他」。切換代幣數與費用時，總計、曲線與圖例同步更新。長條圖仍顯示最近 30 天，熱圖與 3D 仍顯示全年。
+[用量圖](../../Sources/TokenBar/Views/UsageChartCard.swift) 預設顯示[用量趨勢](../../Sources/TokenBar/Views/UsageTrend.swift)，已有圖表偏好者沿用原選擇。圖表選單與 ⌘G 依序切換趨勢、長條圖、熱圖和 3D。趨勢涵蓋所選用戶端的活動日期範圍，90 天內逐日顯示，更長的範圍以整週為單位彙整，最多 90 個點。每個點顯示區間總量，保留無用量的日期，最後一段截止於範圍終日。依目前指標排列用戶端，超過三個時只列前兩名，其餘合併為「其他」。切換代幣數與費用時，總計、曲線與圖例同步更新。熱圖與 3D 仍顯示全年。
+
+[長條圖](../../Sources/TokenBar/Views/UsageBarsChart.swift) 預設顯示最近 30 個日曆日，可切換為 7 或 14 天。標題總量、費用、堆疊長條與下方排名涵蓋同一段期間。切換期間或指標時，同一模型或 Agent 保留原色。下方列出前四名的名稱、占比與用量，可展開完整列表。將指標移到某天時，下方改列該日的明細，按一下長條可查看當天所有項目。
 
 ## Lens inventory
 

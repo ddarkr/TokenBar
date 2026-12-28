@@ -57,8 +57,6 @@
 "Hourly rhythm" = "每小時節奏";
 "Hourly usage" = "每小時用量";
 "Full year" = "整年";
-"Stacked by model" = "依模型堆疊";
-"Stacked by agent" = "依 Agent 堆疊";
 "%@ limits" = "%@ 額度";
 "%@ models" = "%@ 模型";
 "Session / weekly / model limits" = "工作階段／每週／模型額度";
@@ -700,3 +698,14 @@
 "No token counts in this range." = "此期間沒有記錄到 Token 數量。";
 "No cost data in this range." = "此期間沒有費用資料。";
 "%lld weeks" = "%lld 週";
+
+"Last %lld days" = "最近 %lld 天";
+"Range" = "時間範圍";
+"All %lld" = "全部 %lld 項";
+"By agent" = "依 Agent";
+"By model" = "依模型";
+"Group by" = "分組方式";
+"%lld agent" = "%lld 個 Agent";
+"%lld agents" = "%lld 個 Agent";
+"%lld model" = "%lld 個模型";
+"%lld models" = "%lld 個模型";
