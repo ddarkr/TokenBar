@@ -8710,6 +8710,53 @@ enum SelfTest {
                 && newYearBars[28].totalTokens == 10 && newYearBars.last?.isEmpty == true,
             "all-time bars roll across New Year without losing yesterday's usage")
 
+        let barSample = activityPayload(end: "2026-07-30", days: [
+            activityDay("a", "2026-07-01", tokens: 500, cost: 20),
+            activityDay("b", "2026-07-17", tokens: 100, cost: 8),
+            activityDay("a", "2026-07-24", tokens: 80, cost: 2),
+            activityDay("hid", "2026-07-25", tokens: 900, cost: 50),
+            activityDay("b", "2026-07-29", tokens: 10, cost: 4),
+        ])
+        let sampleBars = DayBars.build(
+            payload: barSample, clientIds: ["a", "b"], stackBy: .agent,
+            colors: chartColors, rangeEnd: "2026-07-30", year: nil, today: "2026-07-30")
+        let lastSeven = BarsWindow(days: sampleBars, length: 7, metric: .tokens)
+        let lastSevenCost = BarsWindow(days: sampleBars, length: 7, metric: .cost)
+        let lastFourteen = BarsWindow(days: sampleBars, length: 14, metric: .tokens)
+        let lastThirty = BarsWindow(days: sampleBars, length: 30, metric: .tokens)
+        expect(lastSeven.days.first?.date == "2026-07-24" && lastSeven.total.tokens == 90
+            && lastSeven.total.cost == 6 && lastSeven.ranked.map(\.key) == ["a", "b"],
+            "Bars: seven-day totals and ranks exclude older days and hidden clients")
+        expect(lastFourteen.total.tokens == 190 && lastFourteen.total.cost == 14
+            && lastFourteen.ranked.first?.key == "b" && lastThirty.total.tokens == 690
+            && lastThirty.total.cost == 34 && lastThirty.ranked.first?.key == "a",
+            "Bars: fortnight and month totals and ranking follow the selected calendar window")
+        expect(lastSevenCost.ranked.map(\.key) == ["b", "a"]
+            && lastSevenCost.colorIndices == lastSeven.colorIndices
+            && lastSeven.colorIndices == lastThirty.colorIndices,
+            "Bars: price reorders the list without changing segment colors")
+        expect(lastSeven.detail(5).rows.map(\.key) == ["b"] && lastSeven.detail(5).amount.tokens == 10
+            && lastSeven.detail(5).date == "2026-07-29" && lastSeven.detail(1).rows.isEmpty
+            && lastSeven.detail(nil).amount.tokens == 90 && lastSeven.detail(29).date == nil,
+            "Bars: day detail shows only named contributors and stale indices restore the range")
+        let newYearWeek = BarsWindow(days: newYearBars, length: 7, metric: .tokens)
+        expect(newYearWeek.days.first?.date == "2026-12-26" && newYearWeek.total.tokens == 10
+            && newYearWeek.detail(6).rows.isEmpty && BarsWindow.validLength(0) == 30,
+            "Bars: short ranges include empty today across New Year and unknown lengths fall back")
+        let hugeBars = DayBars.build(
+            payload: activityPayload(end: "2026-07-30", days: [
+                activityDay("b", "2026-07-29", tokens: .max),
+                activityDay("a", "2026-07-30", tokens: .max),
+            ]), clientIds: ["a", "b"], stackBy: .agent,
+            colors: chartColors, rangeEnd: "2026-07-30", year: nil, today: "2026-07-30")
+        let hugeWindow = BarsWindow(days: hugeBars, length: 30, metric: .tokens)
+        expect(hugeWindow.total.tokens == .max && hugeWindow.ranked.map(\.key) == ["a", "b"]
+            && hugeWindow.scale >= Double(Int64.max),
+            "Bars: totals saturate and tied usage has a deterministic order")
+        expect(BarsWindow.scaleCeiling(1_030_000_000) == 1_200_000_000
+            && BarsWindow.scaleCeiling(0) > 0 && BarsWindow.scaleCeiling(0.0043) >= 0.0043,
+            "Bars: the scale covers the peak, empty ranges and sub-cent spend")
+
         let viewport = CGRect(x: 100, y: 200, width: 400, height: 300)
         let chartFrame = CGRect(x: 120, y: 250, width: 360, height: 150)
         let tip = CGSize(width: 210, height: 120)

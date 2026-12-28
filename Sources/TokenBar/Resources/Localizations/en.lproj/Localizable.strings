@@ -301,3 +301,15 @@
 "Never" = "Never";
 "Check for Updates…" = "Check for Updates…";
 "Update Available" = "Update Available";
+
+"Last %lld days" = "Last %lld days";
+"Range" = "Range";
+"All %lld" = "All %lld";
+"By agent" = "By agent";
+"By model" = "By model";
+"Group by" = "Group by";
+"%lld agent" = "%lld agent";
+"%lld agents" = "%lld agents";
+"%lld model" = "%lld model";
+"%lld models" = "%lld models";
+"No usage in this range" = "No usage in this range";

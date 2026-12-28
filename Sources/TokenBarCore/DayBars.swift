@@ -145,7 +145,10 @@ public enum DayBars {
             }
         }
         return agg.values.sorted {
-            metric == .cost ? $0.cost > $1.cost : $0.tokens > $1.tokens
+            if metric == .cost {
+                return $0.cost == $1.cost ? $0.key < $1.key : $0.cost > $1.cost
+            }
+            return $0.tokens == $1.tokens ? $0.key < $1.key : $0.tokens > $1.tokens
         }
     }
 }

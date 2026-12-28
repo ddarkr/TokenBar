@@ -16,7 +16,7 @@ TokenBar reads the session logs that **Claude Code**, **Codex**, **Cursor**, **O
 
 Click the menu bar icon to see all your tools together, or pick one to narrow the view.
 
-- **Usage** — Switch between a trend line, stacked bars, a heatmap and a 3D activity graph. Drill into a month, day or hour to find a spike.
+- **Usage** — Switch between a trend line, stacked bars, a heatmap and a 3D activity graph. In **Bars**, compare tokens or estimated cost by model or agent over the last 7, 14 or 30 days. Hover over a day to see its top contributors or click the bar for the full breakdown.
 - **Quota** — Check when your allowance resets and compare the current pace with past sessions on supported subscriptions.
 - **Cost** — Rank models and agents by estimated spend, then inspect input, output and cache tokens.
 
@@ -41,7 +41,7 @@ While the dashboard is open, press <kbd>⌘</kbd> + <kbd>1</kbd> for all tools, 
 
 ## Install or update
 
-**First install:** Download the DMG from this repository’s GitHub Releases when available. Quit any older copy, open the DMG and drag `TokenBar.app` into Applications. If your version predates Sparkle, upgrade manually once. Ad-hoc builds aren’t notarized by Apple. If Gatekeeper blocks the first launch, use **System Settings → Privacy & Security → Open Anyway** only if you trust the download.
+**First install:** Download the DMG from the [latest release](https://github.com/ddarkr/TokenBar/releases/latest). Quit any older copy, open the DMG and drag `TokenBar.app` into Applications. Versions before 2.5.0 need one manual upgrade. Ad-hoc builds aren’t notarized by Apple. If Gatekeeper blocks the first launch, use **System Settings → Privacy & Security → Open Anyway** only if you trust the download.
 
 **Updates:** By default, Sparkle checks GitHub Releases daily for stable updates, downloads them and installs them when you quit TokenBar. In **Settings → About**, you can turn off automatic installation or automatic checks, or check now. Updates keep your settings and local usage history.
 
