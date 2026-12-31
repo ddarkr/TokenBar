@@ -103,7 +103,7 @@ jobs:
       - name: Archive the unsigned app
         run: tar -cf unsigned.tar -C dist TokenBar.app
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned
           path: unsigned.tar
@@ -150,7 +150,7 @@ jobs:
       # Into RUNNER_TEMP, never over the checkout: the artifact comes from
       # the unprivileged job, and unpacked here it could replace the scripts
       # this job runs with the keys.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned
           path: ${{ runner.temp }}/unsigned
@@ -273,7 +273,7 @@ jobs:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: bash scripts/sparkle_appcast.sh "TokenBar-$VERSION.dmg" "$BUILD" "$VERSION" "$GITHUB_REPOSITORY"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed
           path: |
@@ -314,7 +314,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signed
           path: ${{ runner.temp }}/signed
